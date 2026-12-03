@@ -50,6 +50,10 @@ The response wraps the matched events:
 
 `cached` and `cache_age_seconds` indicate whether the response came from cache and how old it is.
 
+`eose` and `complete` are `true` only when the relay sent EOSE for the query, meaning it had no more stored events to send. They are `false` when the read ended any other way: the relay did not answer in time, stopped sending part-way, closed the subscription or the connection, or 500 events arrived before EOSE. The events collected so far are still returned, but they may not be all of them, and an empty list does not mean nothing matches. An incomplete response is sent with `Cache-Control: no-store` and is not kept in the gateway's cache, so asking again reads the relay again.
+
+If the relay does not accept a connection after three tries, the gateway answers `503` with `{"error":"relay_unavailable"}`, `Cache-Control: no-store` and `Retry-After: 1`.
+
 To bypass the cache and force a fresh relay fetch, add `?nocache=1` (or `nocache=true`) to the query string, or send a `Cache-Control: no-cache` request header.
 
 ### Profile and event lookups

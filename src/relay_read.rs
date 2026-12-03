@@ -1,0 +1,238 @@
+// ABOUTME: Rules for reading one subscription from a relay, free of Worker APIs
+// ABOUTME: Decides when a read ends and whether what was collected is the whole answer
+
+use serde::{Deserialize, Serialize};
+
+/// Most events one read collects.
+pub const EVENT_LIMIT: usize = 500;
+/// Longest a read may run.
+pub const MAX_TIMEOUT_MS: f64 = 5000.0;
+/// Longest gap after an event before the read stops waiting for more.
+pub const IDLE_TIMEOUT_MS: f64 = 300.0;
+/// Longest wait for the first frame.
+pub const EMPTY_TIMEOUT_MS: f64 = 1000.0;
+/// Longest single wait, so the timeouts are re-checked at least this often.
+const POLL_MS: f64 = 500.0;
+
+/// Why a read stopped.
+///
+/// Only [`ReadEnd::Eose`] means the relay said it had sent every stored event
+/// matching the filter. Every other end leaves open that events are missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadEnd {
+    /// The relay sent EOSE for the subscription.
+    Eose,
+    /// No frame arrived within [`EMPTY_TIMEOUT_MS`].
+    EmptyTimeout,
+    /// Events arrived, then nothing for [`IDLE_TIMEOUT_MS`].
+    IdleTimeout,
+    /// The read ran for [`MAX_TIMEOUT_MS`].
+    MaxTimeout,
+    /// [`EVENT_LIMIT`] events were collected before EOSE.
+    Limit,
+    /// The relay closed the subscription or the connection.
+    Closed,
+}
+
+impl ReadEnd {
+    pub fn is_complete(self) -> bool {
+        self == ReadEnd::Eose
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReadEnd::Eose => "eose",
+            ReadEnd::EmptyTimeout => "empty_timeout",
+            ReadEnd::IdleTimeout => "idle_timeout",
+            ReadEnd::MaxTimeout => "max_timeout",
+            ReadEnd::Limit => "limit",
+            ReadEnd::Closed => "closed",
+        }
+    }
+}
+
+/// What one read of the relay produced: the Durable Object's answer to `/query`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RelayRead {
+    pub events: Vec<serde_json::Value>,
+    pub end: ReadEnd,
+}
+
+/// A relay frame, as far as a read cares.
+#[derive(Debug, PartialEq)]
+pub enum Frame {
+    Event(serde_json::Value),
+    Eose,
+    /// The relay ended the subscription with CLOSED.
+    Closed,
+    /// A NOTICE, a frame for another subscription, or anything unreadable.
+    Other,
+}
+
+/// Reads a relay frame for subscription `sub_id`.
+///
+/// EVENT, EOSE and CLOSED count only when they name `sub_id`. An EOSE that is
+/// not this subscription's says nothing about whether this read is complete.
+pub fn classify_frame(text: &str, sub_id: &str) -> Frame {
+    let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(text) else {
+        return Frame::Other;
+    };
+    if parsed.len() < 2 || parsed[1].as_str() != Some(sub_id) {
+        return Frame::Other;
+    }
+    match parsed[0].as_str() {
+        Some("EVENT") if parsed.len() >= 3 => Frame::Event(parsed[2].clone()),
+        Some("EOSE") => Frame::Eose,
+        Some("CLOSED") => Frame::Closed,
+        _ => Frame::Other,
+    }
+}
+
+/// The reason to stop before waiting for another frame, if there is one.
+///
+/// - `elapsed_ms`: time since the REQ was sent.
+/// - `since_last_event_ms`: time since the last event, or since the REQ when
+///   there has been none.
+pub fn end_before_wait(
+    elapsed_ms: f64,
+    since_last_event_ms: f64,
+    event_count: usize,
+) -> Option<ReadEnd> {
+    if elapsed_ms > MAX_TIMEOUT_MS {
+        return Some(ReadEnd::MaxTimeout);
+    }
+    if event_count == 0 {
+        if elapsed_ms >= EMPTY_TIMEOUT_MS {
+            return Some(ReadEnd::EmptyTimeout);
+        }
+        return None;
+    }
+    if since_last_event_ms > IDLE_TIMEOUT_MS {
+        return Some(ReadEnd::IdleTimeout);
+    }
+    if event_count >= EVENT_LIMIT {
+        return Some(ReadEnd::Limit);
+    }
+    if elapsed_ms >= MAX_TIMEOUT_MS {
+        return Some(ReadEnd::MaxTimeout);
+    }
+    None
+}
+
+/// How long to wait for the next frame before checking the timeouts again.
+/// Call only after [`end_before_wait`] returned `None`.
+pub fn wait_ms(elapsed_ms: f64, event_count: usize) -> u32 {
+    let remaining = if event_count == 0 {
+        EMPTY_TIMEOUT_MS - elapsed_ms
+    } else {
+        IDLE_TIMEOUT_MS.min(MAX_TIMEOUT_MS - elapsed_ms)
+    };
+    remaining.clamp(1.0, POLL_MS) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_eose_is_a_complete_read() {
+        assert!(ReadEnd::Eose.is_complete());
+        for end in [
+            ReadEnd::EmptyTimeout,
+            ReadEnd::IdleTimeout,
+            ReadEnd::MaxTimeout,
+            ReadEnd::Limit,
+            ReadEnd::Closed,
+        ] {
+            assert!(!end.is_complete(), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn read_end_serializes_as_its_log_name() {
+        for end in [
+            ReadEnd::Eose,
+            ReadEnd::EmptyTimeout,
+            ReadEnd::IdleTimeout,
+            ReadEnd::MaxTimeout,
+            ReadEnd::Limit,
+            ReadEnd::Closed,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&end).unwrap(),
+                format!("\"{}\"", end.as_str())
+            );
+        }
+        let read: RelayRead =
+            serde_json::from_str(r#"{"events":[{"id":"a"}],"end":"idle_timeout"}"#).unwrap();
+        assert_eq!(read.end, ReadEnd::IdleTimeout);
+        assert_eq!(read.events.len(), 1);
+    }
+
+    #[test]
+    fn frames_for_this_subscription_are_recognised() {
+        assert_eq!(
+            classify_frame(r#"["EVENT","q1",{"id":"a"}]"#, "q1"),
+            Frame::Event(serde_json::json!({"id": "a"}))
+        );
+        assert_eq!(classify_frame(r#"["EOSE","q1"]"#, "q1"), Frame::Eose);
+        assert_eq!(
+            classify_frame(r#"["CLOSED","q1","rate-limited: slow down"]"#, "q1"),
+            Frame::Closed
+        );
+    }
+
+    #[test]
+    fn frames_for_another_subscription_do_not_end_the_read() {
+        assert_eq!(classify_frame(r#"["EOSE","other"]"#, "q1"), Frame::Other);
+        assert_eq!(
+            classify_frame(r#"["EVENT","other",{"id":"a"}]"#, "q1"),
+            Frame::Other
+        );
+        assert_eq!(classify_frame(r#"["CLOSED","other","x"]"#, "q1"), Frame::Other);
+    }
+
+    #[test]
+    fn notices_and_unreadable_frames_are_ignored() {
+        assert_eq!(classify_frame(r#"["NOTICE","slow down"]"#, "q1"), Frame::Other);
+        assert_eq!(classify_frame(r#"["EVENT","q1"]"#, "q1"), Frame::Other);
+        assert_eq!(classify_frame(r#"["EOSE"]"#, "q1"), Frame::Other);
+        assert_eq!(classify_frame("not json", "q1"), Frame::Other);
+        assert_eq!(classify_frame(r#"{"EOSE":"q1"}"#, "q1"), Frame::Other);
+    }
+
+    #[test]
+    fn a_read_with_no_frames_ends_on_the_empty_timeout() {
+        assert_eq!(end_before_wait(0.0, 0.0, 0), None);
+        assert_eq!(end_before_wait(999.0, 999.0, 0), None);
+        assert_eq!(end_before_wait(1000.0, 1000.0, 0), Some(ReadEnd::EmptyTimeout));
+    }
+
+    #[test]
+    fn a_read_with_events_ends_when_they_stop_arriving() {
+        assert_eq!(end_before_wait(1500.0, 300.0, 3), None);
+        assert_eq!(end_before_wait(1500.0, 301.0, 3), Some(ReadEnd::IdleTimeout));
+        // Past the empty timeout, but events are flowing.
+        assert_eq!(end_before_wait(2000.0, 10.0, 1), None);
+    }
+
+    #[test]
+    fn a_read_ends_at_the_event_limit_and_at_the_overall_deadline() {
+        assert_eq!(end_before_wait(100.0, 1.0, EVENT_LIMIT - 1), None);
+        assert_eq!(end_before_wait(100.0, 1.0, EVENT_LIMIT), Some(ReadEnd::Limit));
+        assert_eq!(end_before_wait(5000.0, 1.0, 10), Some(ReadEnd::MaxTimeout));
+        assert_eq!(end_before_wait(5001.0, 1.0, 10), Some(ReadEnd::MaxTimeout));
+        assert_eq!(end_before_wait(5001.0, 5001.0, 0), Some(ReadEnd::MaxTimeout));
+    }
+
+    #[test]
+    fn waits_are_bounded_by_the_timeout_that_applies() {
+        assert_eq!(wait_ms(0.0, 0), 500);
+        assert_eq!(wait_ms(800.0, 0), 200);
+        assert_eq!(wait_ms(100.0, 2), 300);
+        assert_eq!(wait_ms(4900.0, 2), 100);
+        // Never zero: a zero wait would spin without yielding.
+        assert_eq!(wait_ms(999.9, 0), 1);
+    }
+}
