@@ -2,8 +2,7 @@
 // ABOUTME: Handles query execution, request coalescing, and connection management
 
 use crate::relay_read::{
-    classify_frame, end_before_wait, reason_prefix, wait_ms, Frame, ReadEnd, RelayRead,
-    EVENT_LIMIT,
+    classify_frame, end_before_wait, reason_prefix, wait_ms, Frame, ReadEnd, RelayRead, EVENT_LIMIT,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;

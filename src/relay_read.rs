@@ -240,7 +240,10 @@ mod tests {
             classify_frame(r#"["CLOSED","q1","rate-limited: slow down"]"#, "q1"),
             Frame::Closed("rate-limited: slow down".into())
         );
-        assert_eq!(classify_frame(r#"["CLOSED","q1"]"#, "q1"), Frame::Closed(String::new()));
+        assert_eq!(
+            classify_frame(r#"["CLOSED","q1"]"#, "q1"),
+            Frame::Closed(String::new())
+        );
     }
 
     #[test]
@@ -250,7 +253,10 @@ mod tests {
             classify_frame(r#"["EVENT","other",{"id":"a"}]"#, "q1"),
             Frame::Other
         );
-        assert_eq!(classify_frame(r#"["CLOSED","other","x"]"#, "q1"), Frame::Other);
+        assert_eq!(
+            classify_frame(r#"["CLOSED","other","x"]"#, "q1"),
+            Frame::Other
+        );
     }
 
     #[test]
@@ -259,7 +265,10 @@ mod tests {
             classify_frame(r#"["NOTICE","slow down"]"#, "q1"),
             Frame::Notice("slow down".into())
         );
-        assert_eq!(classify_frame(r#"["NOTICE"]"#, "q1"), Frame::Notice(String::new()));
+        assert_eq!(
+            classify_frame(r#"["NOTICE"]"#, "q1"),
+            Frame::Notice(String::new())
+        );
         assert_eq!(classify_frame(r#"["EVENT","q1"]"#, "q1"), Frame::Other);
         assert_eq!(classify_frame(r#"["EOSE"]"#, "q1"), Frame::Other);
         assert_eq!(classify_frame("not json", "q1"), Frame::Other);
@@ -268,12 +277,18 @@ mod tests {
 
     #[test]
     fn only_a_prefix_the_protocol_defines_is_taken_from_a_relay_message() {
-        assert_eq!(reason_prefix("rate-limited: slow down"), Some("rate-limited"));
+        assert_eq!(
+            reason_prefix("rate-limited: slow down"),
+            Some("rate-limited")
+        );
         assert_eq!(
             reason_prefix(r#"error: invalid message: ["REQ","q1",{"authors":["ab"]}]"#),
             Some("error")
         );
-        assert_eq!(reason_prefix("auth-required: sign in"), Some("auth-required"));
+        assert_eq!(
+            reason_prefix("auth-required: sign in"),
+            Some("auth-required")
+        );
         assert_eq!(
             reason_prefix("unsupported: filter contains unknown elements"),
             Some("unsupported")
@@ -291,14 +306,23 @@ mod tests {
     fn a_read_with_no_frames_ends_on_the_empty_timeout() {
         assert_eq!(end_before_wait(0.0, 0.0, 0), None);
         assert_eq!(end_before_wait(999.0, 999.0, 0), None);
-        assert_eq!(end_before_wait(1000.0, 1000.0, 0), Some(ReadEnd::EmptyTimeout));
+        assert_eq!(
+            end_before_wait(1000.0, 1000.0, 0),
+            Some(ReadEnd::EmptyTimeout)
+        );
     }
 
     #[test]
     fn a_read_with_events_ends_when_they_stop_arriving() {
         assert_eq!(end_before_wait(1500.0, 299.0, 3), None);
-        assert_eq!(end_before_wait(1500.0, 300.0, 3), Some(ReadEnd::IdleTimeout));
-        assert_eq!(end_before_wait(1500.0, 301.0, 3), Some(ReadEnd::IdleTimeout));
+        assert_eq!(
+            end_before_wait(1500.0, 300.0, 3),
+            Some(ReadEnd::IdleTimeout)
+        );
+        assert_eq!(
+            end_before_wait(1500.0, 301.0, 3),
+            Some(ReadEnd::IdleTimeout)
+        );
         // Past the empty timeout, but events are flowing.
         assert_eq!(end_before_wait(2000.0, 10.0, 1), None);
     }
@@ -312,17 +336,26 @@ mod tests {
         while end_before_wait(now, now - last_event, 3).is_none() {
             now += f64::from(wait_ms(now, now - last_event, 3));
         }
-        assert_eq!(end_before_wait(now, now - last_event, 3), Some(ReadEnd::IdleTimeout));
+        assert_eq!(
+            end_before_wait(now, now - last_event, 3),
+            Some(ReadEnd::IdleTimeout)
+        );
         assert_eq!(now - last_event, IDLE_TIMEOUT_MS);
     }
 
     #[test]
     fn a_read_ends_at_the_event_limit_and_at_the_overall_deadline() {
         assert_eq!(end_before_wait(100.0, 1.0, EVENT_LIMIT), None);
-        assert_eq!(end_before_wait(100.0, 1.0, EVENT_LIMIT + 1), Some(ReadEnd::Limit));
+        assert_eq!(
+            end_before_wait(100.0, 1.0, EVENT_LIMIT + 1),
+            Some(ReadEnd::Limit)
+        );
         assert_eq!(end_before_wait(5000.0, 1.0, 10), Some(ReadEnd::MaxTimeout));
         assert_eq!(end_before_wait(5001.0, 1.0, 10), Some(ReadEnd::MaxTimeout));
-        assert_eq!(end_before_wait(5001.0, 5001.0, 0), Some(ReadEnd::MaxTimeout));
+        assert_eq!(
+            end_before_wait(5001.0, 5001.0, 0),
+            Some(ReadEnd::MaxTimeout)
+        );
     }
 
     #[test]
