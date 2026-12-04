@@ -247,7 +247,7 @@ impl RelayPool {
 
             // Race between next message and timeout
             let next_msg = event_stream.next();
-            let timeout = Sleep::start(wait_ms(elapsed, events.len()))?;
+            let timeout = Sleep::start(wait_ms(elapsed, now - last_event_time, events.len()))?;
             let result = futures_util::future::select(Box::pin(next_msg), timeout).await;
 
             match result {

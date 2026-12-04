@@ -113,7 +113,10 @@ pub fn end_before_wait(
         }
         return None;
     }
-    if since_last_event_ms > IDLE_TIMEOUT_MS {
+    // At, not past: a wait set for the idle timeout can wake with exactly that
+    // much time passed, because the production clock does not move while code
+    // runs, and waiting again would double the timeout.
+    if since_last_event_ms >= IDLE_TIMEOUT_MS {
         return Some(ReadEnd::IdleTimeout);
     }
     // One event past the limit, not at it: a relay that sends exactly
@@ -129,12 +132,12 @@ pub fn end_before_wait(
 }
 
 /// How long to wait for the next frame before checking the timeouts again.
-/// Call only after [`end_before_wait`] returned `None`.
-pub fn wait_ms(elapsed_ms: f64, event_count: usize) -> u32 {
+/// Call only after [`end_before_wait`] returned `None`, with the same values.
+pub fn wait_ms(elapsed_ms: f64, since_last_event_ms: f64, event_count: usize) -> u32 {
     let remaining = if event_count == 0 {
         EMPTY_TIMEOUT_MS - elapsed_ms
     } else {
-        IDLE_TIMEOUT_MS.min(MAX_TIMEOUT_MS - elapsed_ms)
+        (IDLE_TIMEOUT_MS - since_last_event_ms).min(MAX_TIMEOUT_MS - elapsed_ms)
     };
     remaining.clamp(1.0, POLL_MS) as u32
 }
@@ -229,10 +232,24 @@ mod tests {
 
     #[test]
     fn a_read_with_events_ends_when_they_stop_arriving() {
-        assert_eq!(end_before_wait(1500.0, 300.0, 3), None);
+        assert_eq!(end_before_wait(1500.0, 299.0, 3), None);
+        assert_eq!(end_before_wait(1500.0, 300.0, 3), Some(ReadEnd::IdleTimeout));
         assert_eq!(end_before_wait(1500.0, 301.0, 3), Some(ReadEnd::IdleTimeout));
         // Past the empty timeout, but events are flowing.
         assert_eq!(end_before_wait(2000.0, 10.0, 1), None);
+    }
+
+    #[test]
+    fn a_read_that_goes_quiet_ends_one_idle_timeout_after_the_last_event() {
+        // The production clock advances only between I/O events, so a wait of
+        // `n` ms wakes with exactly `n` ms passed.
+        let last_event = 120.0;
+        let mut now = last_event;
+        while end_before_wait(now, now - last_event, 3).is_none() {
+            now += f64::from(wait_ms(now, now - last_event, 3));
+        }
+        assert_eq!(end_before_wait(now, now - last_event, 3), Some(ReadEnd::IdleTimeout));
+        assert_eq!(now - last_event, IDLE_TIMEOUT_MS);
     }
 
     #[test]
@@ -246,11 +263,14 @@ mod tests {
 
     #[test]
     fn waits_are_bounded_by_the_timeout_that_applies() {
-        assert_eq!(wait_ms(0.0, 0), 500);
-        assert_eq!(wait_ms(800.0, 0), 200);
-        assert_eq!(wait_ms(100.0, 2), 300);
-        assert_eq!(wait_ms(4900.0, 2), 100);
+        assert_eq!(wait_ms(0.0, 0.0, 0), 500);
+        assert_eq!(wait_ms(800.0, 800.0, 0), 200);
+        assert_eq!(wait_ms(100.0, 0.0, 2), 300);
+        // Only what is left of the idle timeout since the last event.
+        assert_eq!(wait_ms(400.0, 200.0, 2), 100);
+        assert_eq!(wait_ms(4900.0, 0.0, 2), 100);
         // Never zero: a zero wait would spin without yielding.
-        assert_eq!(wait_ms(999.9, 0), 1);
+        assert_eq!(wait_ms(999.9, 999.9, 0), 1);
+        assert_eq!(wait_ms(1500.0, 299.9, 2), 1);
     }
 }
