@@ -197,3 +197,55 @@ test("queries arriving together each get their own complete read", async (t) => 
   assert.ok(bodies.every((body) => body.complete));
   assert.equal(seen.upgrades, 4);
 });
+
+test("a relay that sends exactly the event limit and then EOSE answered completely", async (t) => {
+  const limited = { kinds: [1], limit: 500 };
+  const { mf } = await gateway(t, () => accept((socket, sub) => {
+    for (let i = 0; i < 500; i++) send(socket, "EVENT", sub, note(`e${i}`));
+    send(socket, "EOSE", sub);
+  }));
+  const res = await mf.dispatchFetch(queryURL(limited));
+  const body = await res.json();
+  assert.equal(body.events.length, 500);
+  assert.equal(body.complete, true);
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300, s-maxage=300");
+});
+
+test("a relay that sends more than the event limit gives an incomplete read of the limit", async (t) => {
+  const { mf } = await gateway(t, () => accept((socket, sub) => {
+    for (let i = 0; i < 501; i++) send(socket, "EVENT", sub, note(`e${i}`));
+    send(socket, "EOSE", sub);
+  }));
+  const res = await mf.dispatchFetch(queryURL({ kinds: [1], limit: 1000 }));
+  const body = await res.json();
+  assert.equal(body.events.length, 500);
+  assert.equal(body.complete, false);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+});
+
+test("publishing closes the relay WebSocket after receiving OK", async (t) => {
+  const log = { frames: [], closed: false };
+  const { mf } = await gateway(t, () => {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.addEventListener("message", (message) => {
+      const frame = JSON.parse(message.data);
+      log.frames.push(frame);
+      if (frame[0] === "EVENT") send(server, "OK", frame[1].id, true, "");
+    });
+    server.addEventListener("close", () => { log.closed = true; });
+    return new Response(null, { status: 101, webSocket: client });
+  });
+
+  const ns = await mf.getDurableObjectNamespace("RELAY_POOL");
+  const stub = ns.get(ns.idFromName("default"));
+  const res = await stub.fetch("http://do/publish", {
+    method: "POST",
+    body: JSON.stringify(note("pub-1")),
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+  assert.deepEqual(log.frames.map((frame) => frame[0]), ["EVENT"]);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(log.closed, true);
+});

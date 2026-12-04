@@ -1,7 +1,9 @@
 // ABOUTME: Durable Object that maintains persistent websocket connections to Nostr relay
 // ABOUTME: Handles query execution, request coalescing, and connection management
 
-use crate::relay_read::{classify_frame, end_before_wait, wait_ms, Frame, ReadEnd, RelayRead};
+use crate::relay_read::{
+    classify_frame, end_before_wait, wait_ms, Frame, ReadEnd, RelayRead, EVENT_LIMIT,
+};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
@@ -10,6 +12,15 @@ use worker::*;
 
 /// Times the WebSocket upgrade is tried before the relay counts as unavailable.
 const CONNECT_ATTEMPTS: u32 = 3;
+
+/// Closes an accepted outbound WebSocket on every exit path, including early `?` returns.
+struct CloseOnDrop<'a>(&'a WebSocket);
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.close(Some(1000), Some("done"));
+    }
+}
 
 #[durable_object]
 pub struct RelayPool {
@@ -97,15 +108,17 @@ impl RelayPool {
                     let status = res.status_code();
                     let server = res.headers().get("server").ok().flatten();
                     let content_type = res.headers().get("content-type").ok().flatten();
+                    let cf_ray = res.headers().get("cf-ray").ok().flatten();
                     if let Some(ws) = res.websocket() {
                         return Ok(Some(ws));
                     }
                     console_log!(
-                        "relay refused websocket upgrade: attempt={} status={} server={:?} content_type={:?}",
+                        "relay refused websocket upgrade: attempt={} status={} server={:?} content_type={:?} cf_ray={:?}",
                         attempt,
                         status,
                         server,
-                        content_type
+                        content_type,
+                        cf_ray
                     );
                 }
                 Err(e) => {
@@ -113,8 +126,11 @@ impl RelayPool {
                 }
             }
             if attempt < CONNECT_ATTEMPTS {
-                // 150 ms, then 400 ms.
-                Self::sleep_ms(150 + (attempt - 1) * 250).await;
+                // 150 ms, then 400 ms, plus small jitter so concurrent refusals
+                // do not retry in lockstep.
+                let base_ms = 150 + (attempt - 1) * 250;
+                let jitter_ms = (js_sys::Math::random() * 50.0) as u32;
+                Self::sleep_ms(base_ms + jitter_ms).await;
             }
         }
         Ok(None)
@@ -129,6 +145,7 @@ impl RelayPool {
         let Some(ws) = self.connect().await? else {
             return Ok(None);
         };
+        let _close = CloseOnDrop(&ws);
         ws.accept()?;
 
         // Create event stream
@@ -184,11 +201,15 @@ impl RelayPool {
             }
         };
 
+        // The read waits for one frame past the limit; keep only the limit.
+        events.truncate(EVENT_LIMIT);
+
         // End the subscription and the connection. A socket left open stays
         // open on the relay until one side times it out.
         let close_msg = serde_json::json!(["CLOSE", sub_id]);
         let _ = ws.send_with_str(&close_msg.to_string());
-        let _ = ws.close(Some(1000), Some("done"));
+        drop(event_stream);
+        drop(_close);
 
         // The filter is not logged: it can name people.
         console_log!(
@@ -219,6 +240,7 @@ impl RelayPool {
         let Some(ws) = self.connect().await? else {
             return Err("relay did not accept the connection".into());
         };
+        let _close = CloseOnDrop(&ws);
         ws.accept()?;
 
         let mut event_stream = ws.events()?;

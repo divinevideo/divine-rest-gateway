@@ -29,7 +29,7 @@ pub enum ReadEnd {
     IdleTimeout,
     /// The read ran for [`MAX_TIMEOUT_MS`].
     MaxTimeout,
-    /// [`EVENT_LIMIT`] events were collected before EOSE.
+    /// More than [`EVENT_LIMIT`] events arrived before EOSE.
     Limit,
     /// The relay closed the subscription or the connection.
     Closed,
@@ -111,7 +111,10 @@ pub fn end_before_wait(
     if since_last_event_ms > IDLE_TIMEOUT_MS {
         return Some(ReadEnd::IdleTimeout);
     }
-    if event_count >= EVENT_LIMIT {
+    // One event past the limit, not at it: a relay that sends exactly
+    // EVENT_LIMIT events and then EOSE answered completely, and the EOSE is
+    // only seen if the read waits for one more frame.
+    if event_count > EVENT_LIMIT {
         return Some(ReadEnd::Limit);
     }
     if elapsed_ms >= MAX_TIMEOUT_MS {
@@ -219,8 +222,8 @@ mod tests {
 
     #[test]
     fn a_read_ends_at_the_event_limit_and_at_the_overall_deadline() {
-        assert_eq!(end_before_wait(100.0, 1.0, EVENT_LIMIT - 1), None);
-        assert_eq!(end_before_wait(100.0, 1.0, EVENT_LIMIT), Some(ReadEnd::Limit));
+        assert_eq!(end_before_wait(100.0, 1.0, EVENT_LIMIT), None);
+        assert_eq!(end_before_wait(100.0, 1.0, EVENT_LIMIT + 1), Some(ReadEnd::Limit));
         assert_eq!(end_before_wait(5000.0, 1.0, 10), Some(ReadEnd::MaxTimeout));
         assert_eq!(end_before_wait(5001.0, 1.0, 10), Some(ReadEnd::MaxTimeout));
         assert_eq!(end_before_wait(5001.0, 5001.0, 0), Some(ReadEnd::MaxTimeout));
