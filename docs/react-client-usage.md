@@ -309,15 +309,21 @@ export function useFeed(authors: string[], kinds: number[] = [1]) {
       // A short page ends the feed only when the relay finished the read.
       // An incomplete read may have stopped before older events arrived.
       if (complete && page.length < PAGE_SIZE) setHasMore(false);
-      // Relays may send events out of order. Sort newest first, so the last
-      // event in the feed is always the oldest. If such a relay also cuts a
-      // read short, events it did not send can be newer than that one, and
-      // later pages never fetch them.
-      page.sort((a, b) => b.created_at - a.created_at);
       setEvents(prev => {
         // Check against the latest state: another call may have added some.
+        // A page can also hold the same event twice.
         const ids = new Set(prev.map(e => e.id));
-        return [...prev, ...page.filter(e => !ids.has(e.id))];
+        const added = page.filter(e => {
+          if (ids.has(e.id)) return false;
+          ids.add(e.id);
+          return true;
+        });
+        // Relays may send events out of order, and overlapping calls can
+        // finish in either order. Keep the feed newest first, so the last
+        // event is always the oldest. If a relay sends a page out of order
+        // and also cuts the read short, events it did not send can be newer
+        // than that one, and later pages never fetch them.
+        return [...prev, ...added].sort((a, b) => b.created_at - a.created_at);
       });
     } finally {
       setLoading(false);
