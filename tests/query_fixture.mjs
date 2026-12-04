@@ -34,6 +34,7 @@ export { RelayPool };
 /// Answers `/query` the way RelayPool did before reads reported how they
 /// ended: with a bare array of events. During a deploy a new router can reach
 /// a RelayPool still running that code.
+// TODO(#17): remove together with `PoolReply::Events` in src/router.rs.
 export class PreviousRelayPool {
   async fetch() {
     return Response.json([{ id: "a", kind: 1, content: "synthetic" }]);

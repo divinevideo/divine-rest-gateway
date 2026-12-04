@@ -123,7 +123,7 @@ The gateway is a single Cloudflare Worker with these moving parts:
 
 - **Router (`src/router.rs`)** — the Worker `fetch` entry point. It dispatches HTTP requests, applies CORS, checks the cache, and formats responses.
 - **Cache (`src/cache.rs`)** — a thin layer over Workers KV (`REST_GATEWAY_CACHE`) storing query results and publish-status records. Query cache keys are a SHA-256 hash of the raw filter JSON, so any change to the filter (including custom tags) produces a distinct entry.
-- **RelayPool (`src/relay_pool.rs`)** — a Durable Object that opens a WebSocket to the configured Nostr relay and runs the actual `REQ`/`EVENT` exchange. It gives the WebSocket upgrade 2 s per try and 4 s in all, and races message receipt against explicit timeouts (5 s overall, 1 s for empty results, 300 ms idle after the first event), so queries cannot hang indefinitely, and it returns as soon as the relay sends `EOSE`.
+- **RelayPool (`src/relay_pool.rs`)** — a Durable Object that opens a WebSocket to the configured Nostr relay and runs the actual `REQ`/`EVENT` exchange. It gives the WebSocket upgrade 2 s per try and 4 s in all, and races message receipt against explicit timeouts (5 s overall, 1 s for empty results, 300 ms after the latest event), so queries cannot hang indefinitely, and it returns as soon as the relay sends `EOSE`.
 - **Short links (`src/short_links.rs`, `src/short_link_contract.rs`)** — the `POST /api/links` handler: strict CORS, anonymous request and response contract checks, and the bounded call to the link shortener.
 - **ShortLinkLimiter (`src/short_link_limiter.rs`)** — a SQLite-backed Durable Object that serializes the per-IP creation quota so concurrent requests cannot exceed it.
 

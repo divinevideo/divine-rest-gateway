@@ -175,10 +175,9 @@ async fn handle_query(req: Request, env: Env) -> Result<Response> {
 /// The RelayPool's answer to `/query`.
 ///
 /// While a deploy rolls out, this router can reach a RelayPool running
-/// another version. The busy shared RelayPool can keep the old code for a
-/// while after the routers have switched. One from before reads reported how
-/// they ended answers with a bare array of events; one from a later version
-/// can report an end this version does not know, which reads as
+/// another version. A RelayPool from before #16 answers with a bare array of
+/// events. One from a later version can report an end this version does not
+/// know, which reads as
 /// [`ReadEnd::Unknown`](crate::relay_read::ReadEnd::Unknown).
 #[derive(serde::Deserialize)]
 #[serde(untagged)]

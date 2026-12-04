@@ -328,7 +328,9 @@ test("the waits a read cancels let go of the JS values they held", async (t) => 
   for (let n = 1; n <= 5; n++) await read(n);
   // Every frame cancels the wait it raced. A cancelled wait whose promise is
   // never settled keeps two JS values for as long as the shared RelayPool
-  // runs, so these five reads would leave about 2,000 behind.
+  // runs, so these five reads would leave about 2,000 behind. The table
+  // grows in doubling steps, so a failure shows its new length, not that
+  // count.
   assert.equal(await slots(), afterFirstRead);
 });
 
@@ -376,6 +378,7 @@ test("queries arriving together each get their own complete read", async (t) => 
   assert.equal(seen.upgrades, 4);
 });
 
+// TODO(#17): remove together with `PoolReply::Events` in src/router.rs.
 test("a read from a RelayPool of the previous version is served as incomplete", async (t) => {
   const { mf, seen } = await gateway(t, () => accept(() => {}), { relayPool: "PreviousRelayPool" });
 
