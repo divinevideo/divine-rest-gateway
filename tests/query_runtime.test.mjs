@@ -186,6 +186,7 @@ test("a subscription or connection the relay closes is an incomplete read", asyn
   assert.deepEqual(closedFrame.events, [note("a")]);
   // Ended by the CLOSED frame, not by the idle timeout that follows the event.
   await logged(seen, "relay read: end=closed", 1);
+  await logged(seen, "relay closed the subscription: prefix=rate-limited");
 
   mode = "socket-closed";
   const socketClosed = await (await mf.dispatchFetch(queryURL())).json();
@@ -195,12 +196,17 @@ test("a subscription or connection the relay closes is an incomplete read", asyn
 });
 
 test("an EOSE for another subscription does not complete this read", async (t) => {
-  const { mf } = await gateway(t, () => accept((socket) => {
+  const { mf, seen } = await gateway(t, () => accept((socket, sub, sent) => {
     send(socket, "EOSE", "someone-else");
-    send(socket, "NOTICE", "unrelated");
+    // A notice that quotes the filter, as a relay rejecting it might.
+    send(socket, "NOTICE", `error: invalid message: ${JSON.stringify(["REQ", sub, sent])}`);
   }));
   const body = await (await mf.dispatchFetch(queryURL())).json();
   assert.deepEqual(body, { events: [], eose: false, complete: false, cached: false });
+
+  // The notice is logged by its prefix only; the filter it quotes is not.
+  await logged(seen, "relay notice: prefix=error");
+  assert.ok(!seen.logs.some((line) => line.includes(filter.authors[0])), seen.logs.join("\n"));
 });
 
 test("a relay that refuses the upgrade is retried, then reported as unavailable", async (t) => {

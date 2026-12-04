@@ -2,7 +2,8 @@
 // ABOUTME: Handles query execution, request coalescing, and connection management
 
 use crate::relay_read::{
-    classify_frame, end_before_wait, wait_ms, Frame, ReadEnd, RelayRead, EVENT_LIMIT,
+    classify_frame, end_before_wait, reason_prefix, wait_ms, Frame, ReadEnd, RelayRead,
+    EVENT_LIMIT,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -260,7 +261,19 @@ impl RelayPool {
                                 last_event_time = js_sys::Date::now();
                             }
                             Frame::Eose => break ReadEnd::Eose,
-                            Frame::Closed => break ReadEnd::Closed,
+                            Frame::Closed(message) => {
+                                console_log!(
+                                    "relay closed the subscription: prefix={}",
+                                    reason_prefix(&message).unwrap_or("other")
+                                );
+                                break ReadEnd::Closed;
+                            }
+                            Frame::Notice(message) => {
+                                console_log!(
+                                    "relay notice: prefix={}",
+                                    reason_prefix(&message).unwrap_or("other")
+                                );
+                            }
                             Frame::Other => {}
                         }
                     }

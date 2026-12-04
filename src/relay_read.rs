@@ -9,7 +9,7 @@ pub const EVENT_LIMIT: usize = 500;
 pub const MAX_TIMEOUT_MS: f64 = 5000.0;
 /// Longest gap after an event before the read stops waiting for more.
 pub const IDLE_TIMEOUT_MS: f64 = 300.0;
-/// Longest wait for the first frame.
+/// Longest wait for the first event.
 pub const EMPTY_TIMEOUT_MS: f64 = 1000.0;
 /// Longest single wait, so the timeouts are re-checked at least this often.
 const POLL_MS: f64 = 500.0;
@@ -23,7 +23,7 @@ const POLL_MS: f64 = 500.0;
 pub enum ReadEnd {
     /// The relay sent EOSE for the subscription.
     Eose,
-    /// No frame arrived within [`EMPTY_TIMEOUT_MS`].
+    /// No event arrived within [`EMPTY_TIMEOUT_MS`].
     EmptyTimeout,
     /// Events arrived, then nothing for [`IDLE_TIMEOUT_MS`].
     IdleTimeout,
@@ -69,9 +69,11 @@ pub struct RelayRead {
 pub enum Frame {
     Event(serde_json::Value),
     Eose,
-    /// The relay ended the subscription with CLOSED.
-    Closed,
-    /// A NOTICE, a frame for another subscription, or anything unreadable.
+    /// The relay ended the subscription with CLOSED, giving this message.
+    Closed(String),
+    /// A NOTICE from the relay, with its message.
+    Notice(String),
+    /// A frame for another subscription, or anything unreadable.
     Other,
 }
 
@@ -83,15 +85,51 @@ pub fn classify_frame(text: &str, sub_id: &str) -> Frame {
     let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(text) else {
         return Frame::Other;
     };
+    let message = |index: usize| {
+        parsed
+            .get(index)
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    // A NOTICE names no subscription.
+    if parsed.first().and_then(|kind| kind.as_str()) == Some("NOTICE") {
+        return Frame::Notice(message(1));
+    }
     if parsed.len() < 2 || parsed[1].as_str() != Some(sub_id) {
         return Frame::Other;
     }
     match parsed[0].as_str() {
         Some("EVENT") if parsed.len() >= 3 => Frame::Event(parsed[2].clone()),
         Some("EOSE") => Frame::Eose,
-        Some("CLOSED") => Frame::Closed,
+        Some("CLOSED") => Frame::Closed(message(2)),
         _ => Frame::Other,
     }
+}
+
+/// Machine-readable prefixes the protocol defines for relay messages: NIP-01's
+/// standard set, `unsupported` from its examples, and NIP-42's `auth-required`.
+const KNOWN_PREFIXES: [&str; 10] = [
+    "duplicate",
+    "pow",
+    "blocked",
+    "rate-limited",
+    "invalid",
+    "restricted",
+    "mute",
+    "error",
+    "unsupported",
+    "auth-required",
+];
+
+/// The machine-readable prefix of a relay message, such as `rate-limited` in
+/// `rate-limited: slow down`, when it is one the protocol defines.
+///
+/// Only such a prefix is logged. The rest of a message, or a prefix a relay
+/// made up, can quote the filter, which can name people.
+pub fn reason_prefix(message: &str) -> Option<&'static str> {
+    let (prefix, _) = message.split_once(':')?;
+    KNOWN_PREFIXES.into_iter().find(|known| *known == prefix)
 }
 
 /// The reason to stop before waiting for another frame, if there is one.
@@ -200,8 +238,9 @@ mod tests {
         assert_eq!(classify_frame(r#"["EOSE","q1"]"#, "q1"), Frame::Eose);
         assert_eq!(
             classify_frame(r#"["CLOSED","q1","rate-limited: slow down"]"#, "q1"),
-            Frame::Closed
+            Frame::Closed("rate-limited: slow down".into())
         );
+        assert_eq!(classify_frame(r#"["CLOSED","q1"]"#, "q1"), Frame::Closed(String::new()));
     }
 
     #[test]
@@ -215,12 +254,37 @@ mod tests {
     }
 
     #[test]
-    fn notices_and_unreadable_frames_are_ignored() {
-        assert_eq!(classify_frame(r#"["NOTICE","slow down"]"#, "q1"), Frame::Other);
+    fn notices_are_recognised_and_unreadable_frames_are_ignored() {
+        assert_eq!(
+            classify_frame(r#"["NOTICE","slow down"]"#, "q1"),
+            Frame::Notice("slow down".into())
+        );
+        assert_eq!(classify_frame(r#"["NOTICE"]"#, "q1"), Frame::Notice(String::new()));
         assert_eq!(classify_frame(r#"["EVENT","q1"]"#, "q1"), Frame::Other);
         assert_eq!(classify_frame(r#"["EOSE"]"#, "q1"), Frame::Other);
         assert_eq!(classify_frame("not json", "q1"), Frame::Other);
         assert_eq!(classify_frame(r#"{"EOSE":"q1"}"#, "q1"), Frame::Other);
+    }
+
+    #[test]
+    fn only_a_prefix_the_protocol_defines_is_taken_from_a_relay_message() {
+        assert_eq!(reason_prefix("rate-limited: slow down"), Some("rate-limited"));
+        assert_eq!(
+            reason_prefix(r#"error: invalid message: ["REQ","q1",{"authors":["ab"]}]"#),
+            Some("error")
+        );
+        assert_eq!(reason_prefix("auth-required: sign in"), Some("auth-required"));
+        assert_eq!(
+            reason_prefix("unsupported: filter contains unknown elements"),
+            Some("unsupported")
+        );
+        // Any other word before a colon can be something the client asked for.
+        assert_eq!(reason_prefix("alice: no results"), None);
+        assert_eq!(reason_prefix("slow down"), None);
+        assert_eq!(reason_prefix(""), None);
+        assert_eq!(reason_prefix(": nothing before"), None);
+        assert_eq!(reason_prefix("invalid filter: {}"), None);
+        assert_eq!(reason_prefix("Error: capitalised"), None);
     }
 
     #[test]
