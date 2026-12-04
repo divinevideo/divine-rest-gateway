@@ -215,6 +215,19 @@ test("a relay that refuses the upgrade is retried, then reported as unavailable"
   assert.equal(seen.upgrades, 6);
 });
 
+test("a relay that stalls the upgrade is given up on at the connect deadline", async (t) => {
+  // Never answers the upgrade.
+  const { mf, seen } = await gateway(t, () => new Promise(() => {}));
+
+  const response = await within(6000, mf.dispatchFetch(queryURL()));
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error, "relay_unavailable");
+  // 2 s for the first try, the rest of the 4 s for the second, none left for a third.
+  assert.equal(seen.upgrades, 2);
+  await logged(seen, "relay connect timed out: attempt=1 after_ms=2000");
+  await logged(seen, "relay connect timed out: attempt=2");
+});
+
 test("an upgrade refused once succeeds on the retry", async (t) => {
   const { mf, seen } = await gateway(t, (attempt) => attempt === 1
     ? new Response("busy", { status: 503 })

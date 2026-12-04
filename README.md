@@ -52,7 +52,7 @@ The response wraps the matched events:
 
 `eose` and `complete` are `true` only when the relay sent EOSE for the query, meaning it had no more stored events to send. They are `false` when the read ended any other way: the relay did not answer in time, stopped sending part-way, closed the subscription or the connection, or 500 events arrived before EOSE. The events collected so far are still returned, but they may not be all of them, and an empty list does not mean nothing matches. An incomplete response is sent with `Cache-Control: no-store` and is not kept in the gateway's cache, so asking again reads the relay again.
 
-If the relay does not accept a connection after three tries, the gateway answers `503` with `{"error":"relay_unavailable"}`, `Cache-Control: no-store` and `Retry-After: 1`.
+If the relay does not accept a connection after three tries, or within 4 seconds (2 seconds per try), the gateway answers `503` with `{"error":"relay_unavailable"}`, `Cache-Control: no-store` and `Retry-After: 1`.
 
 To bypass the cache and force a fresh relay fetch, add `?nocache=1` (or `nocache=true`) to the query string, or send a `Cache-Control: no-cache` request header.
 
@@ -123,7 +123,7 @@ The gateway is a single Cloudflare Worker with these moving parts:
 
 - **Router (`src/router.rs`)** — the Worker `fetch` entry point. It dispatches HTTP requests, applies CORS, checks the cache, and formats responses.
 - **Cache (`src/cache.rs`)** — a thin layer over Workers KV (`REST_GATEWAY_CACHE`) storing query results and publish-status records. Query cache keys are a SHA-256 hash of the raw filter JSON, so any change to the filter (including custom tags) produces a distinct entry.
-- **RelayPool (`src/relay_pool.rs`)** — a Durable Object that opens a WebSocket to the configured Nostr relay and runs the actual `REQ`/`EVENT` exchange. It races message receipt against explicit timeouts (5 s overall, 1 s for empty results, 300 ms idle after the first event) so queries cannot hang indefinitely, and it returns as soon as the relay sends `EOSE`.
+- **RelayPool (`src/relay_pool.rs`)** — a Durable Object that opens a WebSocket to the configured Nostr relay and runs the actual `REQ`/`EVENT` exchange. It gives the WebSocket upgrade 2 s per try and 4 s in all, and races message receipt against explicit timeouts (5 s overall, 1 s for empty results, 300 ms idle after the first event), so queries cannot hang indefinitely, and it returns as soon as the relay sends `EOSE`.
 - **Short links (`src/short_links.rs`, `src/short_link_contract.rs`)** — the `POST /api/links` handler: strict CORS, anonymous request and response contract checks, and the bounded call to the link shortener.
 - **ShortLinkLimiter (`src/short_link_limiter.rs`)** — a SQLite-backed Durable Object that serializes the per-IP creation quota so concurrent requests cannot exceed it.
 

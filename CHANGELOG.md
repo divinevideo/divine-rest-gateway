@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - `/query`, `/profile/{pubkey}` and `/event/{id}` reported `eose: true` and `complete: true` for every fresh read, including one that a timeout, the 500-event limit or a closed connection ended early, and cached that partial result as the full answer. The flags are now `true` only when the relay sent EOSE. An incomplete read is returned with `Cache-Control: no-store` and is not cached.
-- A relay that did not accept the WebSocket upgrade surfaced as an unhandled `500`. The upgrade is tried three times; if it is still refused the response is a `503` `relay_unavailable` with `Retry-After: 1`, and the status the relay answered is logged.
+- A relay that did not accept the WebSocket upgrade surfaced as an unhandled `500`. The upgrade is tried up to three times, each try is abandoned after 2 seconds and all of them after 4, and if the relay still has not accepted the response is a `503` `relay_unavailable` with `Retry-After: 1`. The status the relay answered is logged.
 - The gateway closes the relay connection when a read ends. It previously ended only the subscription.
 - NIP-98 signature verification hashed the event ID a second time, so every genuine Nostr signature was rejected, including on `POST /publish`. The signature is now verified over the event ID directly.
 

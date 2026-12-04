@@ -12,6 +12,10 @@ use worker::*;
 
 /// Times the WebSocket upgrade is tried before the relay counts as unavailable.
 const CONNECT_ATTEMPTS: u32 = 3;
+/// Longest one upgrade attempt may take before it is abandoned.
+const CONNECT_ATTEMPT_TIMEOUT_MS: f64 = 2000.0;
+/// Longest all upgrade attempts may take together, waits between them included.
+const CONNECT_TIMEOUT_MS: f64 = 4000.0;
 
 /// Closes an accepted outbound WebSocket on every exit path, including early `?` returns.
 struct CloseOnDrop<'a>(&'a WebSocket);
@@ -133,7 +137,8 @@ impl RelayPool {
     }
 
     /// Opens a WebSocket to the relay, or returns `None` when the relay did
-    /// not accept the upgrade after [`CONNECT_ATTEMPTS`] tries.
+    /// not accept the upgrade after [`CONNECT_ATTEMPTS`] tries or within
+    /// [`CONNECT_TIMEOUT_MS`].
     ///
     /// The upgrade is a plain fetch so that a refusal can be logged with the
     /// status the relay answered; `WebSocket::connect` reports only that the
@@ -149,11 +154,19 @@ impl RelayPool {
         .to_string();
         url.set_scheme(&scheme).map_err(|_| "Invalid relay URL")?;
 
+        let deadline = js_sys::Date::now() + CONNECT_TIMEOUT_MS;
         for attempt in 1..=CONNECT_ATTEMPTS {
             let mut req = Request::new(url.as_str(), Method::Get)?;
             req.headers_mut()?.set("upgrade", "websocket")?;
-            match Fetch::Request(req).send().await {
-                Ok(res) => {
+            // A stalled upgrade is abandoned, so a relay that hangs costs one
+            // bounded wait instead of one unbounded wait per attempt.
+            let budget_ms = CONNECT_ATTEMPT_TIMEOUT_MS.min(deadline - js_sys::Date::now());
+            let controller = AbortController::default();
+            let signal = controller.signal();
+            let fetch = Fetch::Request(req);
+            let upgrade = Box::pin(fetch.send_with_signal(&signal));
+            match futures_util::future::select(upgrade, Sleep::start(budget_ms as u32)?).await {
+                futures_util::future::Either::Left((Ok(res), _)) => {
                     let status = res.status_code();
                     let server = res.headers().get("server").ok().flatten();
                     let content_type = res.headers().get("content-type").ok().flatten();
@@ -170,8 +183,16 @@ impl RelayPool {
                         cf_ray
                     );
                 }
-                Err(e) => {
+                futures_util::future::Either::Left((Err(e), _)) => {
                     console_log!("relay connect failed: attempt={} error={}", attempt, e);
+                }
+                futures_util::future::Either::Right(_) => {
+                    controller.abort();
+                    console_log!(
+                        "relay connect timed out: attempt={} after_ms={}",
+                        attempt,
+                        budget_ms as u64
+                    );
                 }
             }
             if attempt < CONNECT_ATTEMPTS {
@@ -179,7 +200,12 @@ impl RelayPool {
                 // do not retry in lockstep.
                 let base_ms = 150 + (attempt - 1) * 250;
                 let jitter_ms = (js_sys::Math::random() * 50.0) as u32;
-                Sleep::start(base_ms + jitter_ms)?.await;
+                let wait_ms = base_ms + jitter_ms;
+                // No attempt starts once the connect deadline would have passed.
+                if js_sys::Date::now() + f64::from(wait_ms) >= deadline {
+                    break;
+                }
+                Sleep::start(wait_ms)?.await;
             }
         }
         Ok(None)
