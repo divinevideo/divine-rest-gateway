@@ -301,8 +301,9 @@ export function useFeed(authors: string[], kinds: number[] = [1]) {
       // again; the events already shown are dropped below.
       let { events: page, complete } = await fetchPage(oldest?.created_at);
       if (oldest && page.length >= PAGE_SIZE && page.every(e => shown.has(e.id))) {
-        // At least a page of events share that second, and `until` cannot
-        // page within one. Step past it; any more events in it are skipped.
+        // A full page brought nothing new, and `until` cannot page within
+        // one second. Step past it so the feed keeps moving; events in that
+        // second the relay did not send are skipped.
         ({ events: page, complete } = await fetchPage(oldest.created_at - 1));
       }
 
