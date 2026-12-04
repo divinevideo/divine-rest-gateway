@@ -33,6 +33,7 @@ impl Drop for CloseOnDrop<'_> {
 struct Sleep {
     done: JsFuture,
     timer: JsValue,
+    resolve: js_sys::Function,
 }
 
 impl Sleep {
@@ -43,12 +44,17 @@ impl Sleep {
             js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("setTimeout"))?
                 .dyn_into()?;
         let mut timer = Ok(JsValue::UNDEFINED);
+        let mut resolve_fn = None;
         let done = js_sys::Promise::new(&mut |resolve, _| {
             timer = set_timeout.call2(&JsValue::NULL, &resolve, &JsValue::from(ms));
+            resolve_fn = Some(resolve);
         });
+        let timer = timer?;
+        let resolve = resolve_fn.ok_or_else(|| Error::from("Promise executor did not run"))?;
         Ok(Self {
             done: JsFuture::from(done),
-            timer: timer?,
+            timer,
+            resolve,
         })
     }
 }
@@ -73,6 +79,9 @@ impl Drop for Sleep {
         {
             let _ = clear_timeout.call1(&JsValue::NULL, &self.timer);
         }
+        // Settle the promise so JsFuture releases its Rc callback cycle on
+        // cancelled waits; resolving an already-settled promise is a no-op.
+        let _ = self.resolve.call0(&JsValue::NULL);
     }
 }
 
@@ -157,11 +166,15 @@ impl RelayPool {
 
         let deadline = js_sys::Date::now() + CONNECT_TIMEOUT_MS;
         for attempt in 1..=CONNECT_ATTEMPTS {
+            let remaining_ms = deadline - js_sys::Date::now();
+            if remaining_ms <= 0.0 {
+                break;
+            }
             let mut req = Request::new(url.as_str(), Method::Get)?;
             req.headers_mut()?.set("upgrade", "websocket")?;
             // A stalled upgrade is abandoned, so a relay that hangs costs one
             // bounded wait instead of one unbounded wait per attempt.
-            let budget_ms = CONNECT_ATTEMPT_TIMEOUT_MS.min(deadline - js_sys::Date::now());
+            let budget_ms = CONNECT_ATTEMPT_TIMEOUT_MS.min(remaining_ms);
             let controller = AbortController::default();
             let signal = controller.signal();
             let fetch = Fetch::Request(req);

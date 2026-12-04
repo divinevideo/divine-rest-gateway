@@ -6,15 +6,17 @@ import gateway, { RelayPool } from "../build/worker/shim.mjs";
 
 const live = new Set();
 let refuseTimers = false;
+let extraTimerDelayMs = 0;
 const realSetTimeout = globalThis.setTimeout;
 const realClearTimeout = globalThis.clearTimeout;
 
 globalThis.setTimeout = function (callback, ms, ...args) {
   if (refuseTimers) throw new Error("synthetic: too many active timers");
+  const delay = Number(ms) + extraTimerDelayMs;
   const timer = realSetTimeout.call(globalThis, (...values) => {
     live.delete(timer);
     callback(...values);
-  }, ms, ...args);
+  }, delay, ...args);
   live.add(timer);
   return timer;
 };
@@ -70,6 +72,10 @@ export default class extends gateway {
       if (url.pathname === "/timers") return Response.json({ live: live.size });
       if (url.pathname === "/refuse-timers" || url.pathname === "/allow-timers") {
         refuseTimers = url.pathname === "/refuse-timers";
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === "/delay-timers") {
+        extraTimerDelayMs = Number(url.searchParams.get("ms") ?? 0);
         return new Response(null, { status: 204 });
       }
     }

@@ -250,6 +250,19 @@ test("a relay that stalls the upgrade is given up on at the connect deadline", a
   await logged(seen, "relay connect timed out: attempt=2");
 });
 
+test("an overdue retry backoff does not start another upgrade past the connect deadline", async (t) => {
+  const { mf, seen } = await gateway(t, async () => {
+    // Delay the retry backoff timer past the 4 s connect deadline.
+    await mf.dispatchFetch("https://fixture/delay-timers?ms=4000");
+    return new Response("busy", { status: 503 });
+  });
+
+  const response = await within(6000, mf.dispatchFetch(queryURL()));
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error, "relay_unavailable");
+  assert.equal(seen.upgrades, 1);
+});
+
 test("an upgrade refused once succeeds on the retry", async (t) => {
   const { mf, seen } = await gateway(t, (attempt) => attempt === 1
     ? new Response("busy", { status: 503 })
