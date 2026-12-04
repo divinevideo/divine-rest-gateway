@@ -26,8 +26,8 @@ function collectLines(stream, lines) {
 
 /// Starts the gateway. `relay(attempt)` answers each WebSocket upgrade.
 /// `seen.logs` holds what the Worker printed. `relayPool` names the class
-/// behind the RELAY_POOL binding.
-async function gateway(t, relay, { relayPool = "RelayPool" } = {}) {
+/// behind the RELAY_POOL binding; `bindings` adds to the Worker's vars.
+async function gateway(t, relay, { relayPool = "RelayPool", bindings = {} } = {}) {
   const seen = { upgrades: 0, unexpected: [], logs: [] };
   const mf = new Miniflare({
     modules: true,
@@ -39,7 +39,7 @@ async function gateway(t, relay, { relayPool = "RelayPool" } = {}) {
     compatibilityDate: "2024-01-01",
     compatibilityFlags: ["nodejs_compat"],
     cf: false,
-    bindings: { RELAY_URL: "wss://relay.test" },
+    bindings: { RELAY_URL: "wss://relay.test", ...bindings },
     kvNamespaces: ["REST_GATEWAY_CACHE"],
     durableObjects: { RELAY_POOL: relayPool },
     outboundService(request) {
@@ -129,6 +129,20 @@ test("a read the relay finishes is complete and is cached", async (t) => {
   assert.equal(body.complete, true);
   assert.deepEqual(body.events, [note("a"), note("b")]);
   assert.equal(seen.upgrades, 1);
+});
+
+test("a complete read is still answered when caching it fails", async (t) => {
+  const { mf, seen } = await gateway(t, () => accept((socket, sub) => {
+    send(socket, "EVENT", sub, note("a"));
+    send(socket, "EOSE", sub);
+  }), { bindings: { CACHE_WRITES_FAIL: "true" } });
+
+  const response = await mf.dispatchFetch(queryURL());
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    events: [note("a")], eose: true, complete: true, cached: false,
+  });
+  await logged(seen, "query cache write failed: ");
 });
 
 test("a relay that never answers gives an incomplete read that is not cached", async (t) => {

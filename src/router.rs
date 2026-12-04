@@ -147,9 +147,15 @@ async fn handle_query(req: Request, env: Env) -> Result<Response> {
     // Only a read the relay finished is stored. A partial one would be served
     // as the whole answer to every later request for the same filter.
     if complete {
-        cache
+        // The events are the answer whether or not they could be stored. KV
+        // refuses a second write to one key within a second, which two
+        // simultaneous misses for the same filter, or a nocache refresh, cause.
+        if let Err(e) = cache
             .put_query(&cache_key, events.clone(), true, filter.ttl_seconds())
-            .await?;
+            .await
+        {
+            console_error!("query cache write failed: {}", e);
+        }
     }
 
     let response = QueryResponse {

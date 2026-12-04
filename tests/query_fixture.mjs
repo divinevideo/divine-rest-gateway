@@ -1,6 +1,7 @@
 // Test-only entry for the query runtime tests. The Worker and its RelayPool run
-// unchanged; this module counts the timers they leave running, and can refuse
-// new ones the way the runtime does once too many are active.
+// unchanged; this module counts the timers they leave running, can refuse new
+// ones the way the runtime does once too many are active, and can make cache
+// writes fail.
 import gateway, { RelayPool } from "../build/worker/shim.mjs";
 
 const live = new Set();
@@ -42,7 +43,27 @@ export class LaterRelayPool {
   }
 }
 
+/// The cache, except that every write fails the way KV refuses a second write
+/// to one key within a second.
+function failingWrites(kv) {
+  return {
+    get: (...args) => kv.get(...args),
+    getWithMetadata: (...args) => kv.getWithMetadata(...args),
+    list: (...args) => kv.list(...args),
+    delete: (...args) => kv.delete(...args),
+    put: async () => {
+      throw new Error("KV PUT failed: 429 Too Many Requests");
+    },
+  };
+}
+
 export default class extends gateway {
+  constructor(ctx, env) {
+    super(ctx, env.CACHE_WRITES_FAIL === "true"
+      ? { ...env, REST_GATEWAY_CACHE: failingWrites(env.REST_GATEWAY_CACHE) }
+      : env);
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     if (url.hostname === "fixture") {
