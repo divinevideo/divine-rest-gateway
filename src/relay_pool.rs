@@ -328,11 +328,21 @@ impl RelayPool {
         let timeout_ms = 3000.0;
 
         loop {
-            if js_sys::Date::now() - start > timeout_ms {
+            let remaining_ms = timeout_ms - (js_sys::Date::now() - start);
+            if remaining_ms <= 0.0 {
                 return Ok(false);
             }
 
-            match event_stream.next().await {
+            // Raced against the time left, so a relay that never answers OK
+            // cannot hold the publish, and its socket, open.
+            let next = Box::pin(event_stream.next());
+            let frame = match futures_util::future::select(next, Sleep::start(remaining_ms as u32)?)
+                .await
+            {
+                futures_util::future::Either::Left((frame, _)) => frame,
+                futures_util::future::Either::Right(_) => return Ok(false),
+            };
+            match frame {
                 Some(Ok(WebsocketEvent::Message(msg))) => {
                     if let Some(text) = msg.text() {
                         if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {

@@ -388,6 +388,31 @@ test("a relay that sends more than the event limit gives an incomplete read of t
   assert.equal(res.headers.get("cache-control"), "no-store");
 });
 
+test("a publish the relay never answers gives up after its 3 s wait and closes the socket", async (t) => {
+  const log = { frames: [], closed: false };
+  const { mf } = await gateway(t, () => {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    // Takes the EVENT, then only sends a NOTICE: no OK ever comes.
+    server.addEventListener("message", (message) => {
+      log.frames.push(JSON.parse(message.data));
+      send(server, "NOTICE", "error: could not parse");
+    });
+    server.addEventListener("close", () => { log.closed = true; });
+    return new Response(null, { status: 101, webSocket: client });
+  });
+
+  const pools = await mf.getDurableObjectNamespace("RELAY_POOL");
+  const response = await within(5000, pools.get(pools.idFromName("default")).fetch("http://do/publish", {
+    method: "POST",
+    body: JSON.stringify(note("pub-2")),
+  }));
+  assert.deepEqual(await response.json(), { ok: false });
+  assert.deepEqual(log.frames.map((frame) => frame[0]), ["EVENT"]);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(log.closed, true);
+});
+
 test("publishing closes the relay WebSocket after receiving OK", async (t) => {
   const log = { frames: [], closed: false };
   const { mf } = await gateway(t, () => {
