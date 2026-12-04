@@ -33,6 +33,10 @@ pub enum ReadEnd {
     Limit,
     /// The relay closed the subscription or the connection.
     Closed,
+    /// An end this version does not know: a RelayPool running a later version
+    /// can report one while a deploy rolls out. Never complete.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ReadEnd {
@@ -48,6 +52,7 @@ impl ReadEnd {
             ReadEnd::MaxTimeout => "max_timeout",
             ReadEnd::Limit => "limit",
             ReadEnd::Closed => "closed",
+            ReadEnd::Unknown => "unknown",
         }
     }
 }
@@ -147,6 +152,7 @@ mod tests {
             ReadEnd::MaxTimeout,
             ReadEnd::Limit,
             ReadEnd::Closed,
+            ReadEnd::Unknown,
         ] {
             assert!(!end.is_complete(), "{end:?}");
         }
@@ -161,6 +167,7 @@ mod tests {
             ReadEnd::MaxTimeout,
             ReadEnd::Limit,
             ReadEnd::Closed,
+            ReadEnd::Unknown,
         ] {
             assert_eq!(
                 serde_json::to_string(&end).unwrap(),
@@ -171,6 +178,14 @@ mod tests {
             serde_json::from_str(r#"{"events":[{"id":"a"}],"end":"idle_timeout"}"#).unwrap();
         assert_eq!(read.end, ReadEnd::IdleTimeout);
         assert_eq!(read.events.len(), 1);
+    }
+
+    #[test]
+    fn an_end_this_version_does_not_know_is_read_as_unknown() {
+        let read: RelayRead =
+            serde_json::from_str(r#"{"events":[],"end":"some_later_end"}"#).unwrap();
+        assert_eq!(read.end, ReadEnd::Unknown);
+        assert!(!read.end.is_complete());
     }
 
     #[test]

@@ -25,6 +25,23 @@ globalThis.clearTimeout = function (timer) {
 
 export { RelayPool };
 
+/// Answers `/query` the way RelayPool did before reads reported how they
+/// ended: with a bare array of events. During a deploy a new router can reach
+/// a RelayPool still running that code.
+export class PreviousRelayPool {
+  async fetch() {
+    return Response.json([{ id: "a", kind: 1, content: "synthetic" }]);
+  }
+}
+
+/// Answers `/query` the way a RelayPool of a later version might: with an
+/// `end` this version does not know.
+export class LaterRelayPool {
+  async fetch() {
+    return Response.json({ events: [{ id: "a", kind: 1, content: "synthetic" }], end: "some_later_end" });
+  }
+}
+
 export default class extends gateway {
   async fetch(request) {
     const url = new URL(request.url);

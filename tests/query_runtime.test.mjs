@@ -25,8 +25,9 @@ function collectLines(stream, lines) {
 }
 
 /// Starts the gateway. `relay(attempt)` answers each WebSocket upgrade.
-/// `seen.logs` holds what the Worker printed.
-async function gateway(t, relay) {
+/// `seen.logs` holds what the Worker printed. `relayPool` names the class
+/// behind the RELAY_POOL binding.
+async function gateway(t, relay, { relayPool = "RelayPool" } = {}) {
   const seen = { upgrades: 0, unexpected: [], logs: [] };
   const mf = new Miniflare({
     modules: true,
@@ -40,7 +41,7 @@ async function gateway(t, relay) {
     cf: false,
     bindings: { RELAY_URL: "wss://relay.test" },
     kvNamespaces: ["REST_GATEWAY_CACHE"],
-    durableObjects: { RELAY_POOL: "RelayPool" },
+    durableObjects: { RELAY_POOL: relayPool },
     outboundService(request) {
       seen.upgrades++;
       // Recorded, not asserted: an assertion thrown here would only reach the
@@ -299,6 +300,47 @@ test("queries arriving together each get their own complete read", async (t) => 
   assert.deepEqual(bodies.map((body) => body.events[0].id), ["01", "02", "03", "04"]);
   assert.ok(bodies.every((body) => body.complete));
   assert.equal(seen.upgrades, 4);
+});
+
+test("a read from a RelayPool of the previous version is served as incomplete", async (t) => {
+  const { mf, seen } = await gateway(t, () => accept(() => {}), { relayPool: "PreviousRelayPool" });
+
+  const first = await mf.dispatchFetch(queryURL());
+  assert.equal(first.status, 200);
+  assert.deepEqual(await first.json(), {
+    events: [note("a")], eose: false, complete: false, cached: false,
+  });
+  assert.equal(first.headers.get("cache-control"), "no-store");
+  assert.equal((await (await mf.dispatchFetch(queryURL())).json()).cached, false);
+  assert.equal(seen.upgrades, 0);
+});
+
+test("a read whose end this version does not know is served as incomplete", async (t) => {
+  const { mf, seen } = await gateway(t, () => accept(() => {}), { relayPool: "LaterRelayPool" });
+
+  const first = await mf.dispatchFetch(queryURL());
+  assert.equal(first.status, 200);
+  assert.deepEqual(await first.json(), {
+    events: [note("a")], eose: false, complete: false, cached: false,
+  });
+  assert.equal(first.headers.get("cache-control"), "no-store");
+  assert.equal(seen.upgrades, 0);
+});
+
+test("the RelayPool answers /query in the form routers already running read", async (t) => {
+  const { mf } = await gateway(t, () => accept((socket, sub) => {
+    send(socket, "EVENT", sub, note("a"));
+    send(socket, "EOSE", sub);
+  }));
+
+  const pools = await mf.getDurableObjectNamespace("RELAY_POOL");
+  const response = await pools.get(pools.idFromName("default")).fetch("http://do/query", {
+    method: "POST",
+    body: JSON.stringify(filter),
+  });
+  // Routers already running read this shape; changing it breaks them for
+  // as long as a deploy takes to reach every router.
+  assert.deepEqual(await response.json(), { events: [note("a")], end: "eose" });
 });
 
 test("a relay that sends exactly the event limit and then EOSE answered completely", async (t) => {

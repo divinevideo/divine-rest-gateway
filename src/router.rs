@@ -134,19 +134,26 @@ async fn handle_query(req: Request, env: Env) -> Result<Response> {
     if do_resp.status_code() == 503 {
         return relay_unavailable();
     }
-    let read: RelayRead = do_resp.json().await?;
-    let complete = read.end.is_complete();
+    let (events, complete) = match do_resp.json::<PoolReply>().await? {
+        PoolReply::Read(read) => {
+            let complete = read.end.is_complete();
+            (read.events, complete)
+        }
+        // Served, but neither cached nor called complete: a RelayPool of that
+        // version cannot say whether its read finished.
+        PoolReply::Events(events) => (events, false),
+    };
 
     // Only a read the relay finished is stored. A partial one would be served
     // as the whole answer to every later request for the same filter.
     if complete {
         cache
-            .put_query(&cache_key, read.events.clone(), true, filter.ttl_seconds())
+            .put_query(&cache_key, events.clone(), true, filter.ttl_seconds())
             .await?;
     }
 
     let response = QueryResponse {
-        events: read.events,
+        events,
         eose: complete,
         complete,
         cached: false,
@@ -157,6 +164,22 @@ async fn handle_query(req: Request, env: Env) -> Result<Response> {
     } else {
         json_response_uncached(&response, 200)
     }
+}
+
+/// The RelayPool's answer to `/query`.
+///
+/// While a deploy rolls out, this router can reach a RelayPool running
+/// another version. The busy shared RelayPool can keep the old code for a
+/// while after the routers have switched. One from before reads reported how
+/// they ended answers with a bare array of events; one from a later version
+/// can report an end this version does not know, which reads as
+/// [`ReadEnd::Unknown`](crate::relay_read::ReadEnd::Unknown).
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum PoolReply {
+    // TODO(#17): remove once production runs #16 or later.
+    Events(Vec<serde_json::Value>),
+    Read(RelayRead),
 }
 
 /// The relay did not accept a connection. Nothing was read, so there is no
