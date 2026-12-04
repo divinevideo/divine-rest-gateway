@@ -134,19 +134,32 @@ async fn handle_query(req: Request, env: Env) -> Result<Response> {
     if do_resp.status_code() == 503 {
         return relay_unavailable();
     }
-    let read: RelayRead = do_resp.json().await?;
-    let complete = read.end.is_complete();
+    let (events, complete) = match do_resp.json::<PoolReply>().await? {
+        PoolReply::Read(read) => {
+            let complete = read.end.is_complete();
+            (read.events, complete)
+        }
+        // Served, but neither cached nor called complete: a RelayPool of that
+        // version cannot say whether its read finished.
+        PoolReply::Events(events) => (events, false),
+    };
 
     // Only a read the relay finished is stored. A partial one would be served
     // as the whole answer to every later request for the same filter.
     if complete {
-        cache
-            .put_query(&cache_key, read.events.clone(), true, filter.ttl_seconds())
-            .await?;
+        // The events are the answer whether or not they could be stored. KV
+        // refuses a second write to one key within a second, which two
+        // simultaneous misses for the same filter, or a nocache refresh, cause.
+        if let Err(e) = cache
+            .put_query(&cache_key, events.clone(), true, filter.ttl_seconds())
+            .await
+        {
+            console_error!("query cache write failed: {}", e);
+        }
     }
 
     let response = QueryResponse {
-        events: read.events,
+        events,
         eose: complete,
         complete,
         cached: false,
@@ -159,13 +172,32 @@ async fn handle_query(req: Request, env: Env) -> Result<Response> {
     }
 }
 
+/// The RelayPool's answer to `/query`.
+///
+/// While a deploy rolls out, this router can reach a RelayPool running
+/// another version. A RelayPool from before #16 answers with a bare array of
+/// events. One from a later version can report an end this version does not
+/// know, which reads as
+/// [`ReadEnd::Unknown`](crate::relay_read::ReadEnd::Unknown).
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum PoolReply {
+    // TODO(#17): remove once production runs #16 or later.
+    Events(Vec<serde_json::Value>),
+    Read(RelayRead),
+}
+
 /// The relay did not accept a connection. Nothing was read, so there is no
 /// result to return and nothing a client or proxy should keep.
 fn relay_unavailable() -> Result<Response> {
     let err = ErrorResponse::new("relay_unavailable")
         .with_detail("the relay did not accept the connection");
     let mut response = json_response_uncached(&err, 503)?;
-    response.headers_mut().set("Retry-After", "1")?;
+    let headers = response.headers_mut();
+    headers.set("Retry-After", "1")?;
+    // Retry-After is not a CORS-safelisted response header: without this, a
+    // browser page on another origin cannot read it.
+    headers.set("Access-Control-Expose-Headers", "Retry-After")?;
     Ok(response)
 }
 

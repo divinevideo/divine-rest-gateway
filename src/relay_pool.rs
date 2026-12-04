@@ -2,7 +2,8 @@
 // ABOUTME: Handles query execution, request coalescing, and connection management
 
 use crate::relay_read::{
-    classify_frame, end_before_wait, wait_ms, Frame, ReadEnd, RelayRead, EVENT_LIMIT,
+    classify_frame, end_before_wait, reason_prefix, wait_ms, Frame, ReadEnd, RelayRead,
+    EVENT_LIMIT,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -12,6 +13,10 @@ use worker::*;
 
 /// Times the WebSocket upgrade is tried before the relay counts as unavailable.
 const CONNECT_ATTEMPTS: u32 = 3;
+/// Longest one upgrade attempt may take before it is abandoned.
+const CONNECT_ATTEMPT_TIMEOUT_MS: f64 = 2000.0;
+/// Longest all upgrade attempts may take together, waits between them included.
+const CONNECT_TIMEOUT_MS: f64 = 4000.0;
 
 /// Closes an accepted outbound WebSocket on every exit path, including early `?` returns.
 struct CloseOnDrop<'a>(&'a WebSocket);
@@ -19,6 +24,64 @@ struct CloseOnDrop<'a>(&'a WebSocket);
 impl Drop for CloseOnDrop<'_> {
     fn drop(&mut self) {
         let _ = self.0.close(Some(1000), Some("done"));
+    }
+}
+
+/// A wait of some milliseconds. Dropping it clears its timer, so a wait that
+/// lost a race stops counting against the runtime's limit on active timers;
+/// every frame a read receives starts one.
+struct Sleep {
+    done: JsFuture,
+    timer: JsValue,
+    resolve: js_sys::Function,
+}
+
+impl Sleep {
+    /// Starts the timer, or fails when the runtime refuses one, rather than
+    /// returning a wait that never ends.
+    fn start(ms: u32) -> Result<Self> {
+        let set_timeout: js_sys::Function =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("setTimeout"))?
+                .dyn_into()?;
+        let mut timer = Ok(JsValue::UNDEFINED);
+        let mut resolve_fn = None;
+        let done = js_sys::Promise::new(&mut |resolve, _| {
+            timer = set_timeout.call2(&JsValue::NULL, &resolve, &JsValue::from(ms));
+            resolve_fn = Some(resolve);
+        });
+        let timer = timer?;
+        let resolve = resolve_fn.ok_or_else(|| Error::from("Promise executor did not run"))?;
+        Ok(Self {
+            done: JsFuture::from(done),
+            timer,
+            resolve,
+        })
+    }
+}
+
+impl std::future::Future for Sleep {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        std::pin::Pin::new(&mut self.done).poll(cx).map(|_| ())
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        // Clearing a timer that already fired does nothing.
+        if let Ok(clear_timeout) =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("clearTimeout"))
+                .and_then(|clear| clear.dyn_into::<js_sys::Function>())
+        {
+            let _ = clear_timeout.call1(&JsValue::NULL, &self.timer);
+        }
+        // Settle the promise so JsFuture releases its Rc callback cycle on
+        // cancelled waits; resolving an already-settled promise is a no-op.
+        let _ = self.resolve.call0(&JsValue::NULL);
     }
 }
 
@@ -84,7 +147,8 @@ impl RelayPool {
     }
 
     /// Opens a WebSocket to the relay, or returns `None` when the relay did
-    /// not accept the upgrade after [`CONNECT_ATTEMPTS`] tries.
+    /// not accept the upgrade after [`CONNECT_ATTEMPTS`] tries or within
+    /// [`CONNECT_TIMEOUT_MS`].
     ///
     /// The upgrade is a plain fetch so that a refusal can be logged with the
     /// status the relay answered; `WebSocket::connect` reports only that the
@@ -100,11 +164,23 @@ impl RelayPool {
         .to_string();
         url.set_scheme(&scheme).map_err(|_| "Invalid relay URL")?;
 
+        let deadline = js_sys::Date::now() + CONNECT_TIMEOUT_MS;
         for attempt in 1..=CONNECT_ATTEMPTS {
+            let remaining_ms = deadline - js_sys::Date::now();
+            if remaining_ms <= 0.0 {
+                break;
+            }
             let mut req = Request::new(url.as_str(), Method::Get)?;
             req.headers_mut()?.set("upgrade", "websocket")?;
-            match Fetch::Request(req).send().await {
-                Ok(res) => {
+            // A stalled upgrade is abandoned, so a relay that hangs costs one
+            // bounded wait instead of one unbounded wait per attempt.
+            let budget_ms = CONNECT_ATTEMPT_TIMEOUT_MS.min(remaining_ms);
+            let controller = AbortController::default();
+            let signal = controller.signal();
+            let fetch = Fetch::Request(req);
+            let upgrade = Box::pin(fetch.send_with_signal(&signal));
+            match futures_util::future::select(upgrade, Sleep::start(budget_ms as u32)?).await {
+                futures_util::future::Either::Left((Ok(res), _)) => {
                     let status = res.status_code();
                     let server = res.headers().get("server").ok().flatten();
                     let content_type = res.headers().get("content-type").ok().flatten();
@@ -121,8 +197,16 @@ impl RelayPool {
                         cf_ray
                     );
                 }
-                Err(e) => {
+                futures_util::future::Either::Left((Err(e), _)) => {
                     console_log!("relay connect failed: attempt={} error={}", attempt, e);
+                }
+                futures_util::future::Either::Right(_) => {
+                    controller.abort();
+                    console_log!(
+                        "relay connect timed out: attempt={} after_ms={}",
+                        attempt,
+                        budget_ms as u64
+                    );
                 }
             }
             if attempt < CONNECT_ATTEMPTS {
@@ -130,7 +214,12 @@ impl RelayPool {
                 // do not retry in lockstep.
                 let base_ms = 150 + (attempt - 1) * 250;
                 let jitter_ms = (js_sys::Math::random() * 50.0) as u32;
-                Self::sleep_ms(base_ms + jitter_ms).await;
+                let wait_ms = base_ms + jitter_ms;
+                // No attempt starts once the connect deadline would have passed.
+                if js_sys::Date::now() + f64::from(wait_ms) >= deadline {
+                    break;
+                }
+                Sleep::start(wait_ms)?.await;
             }
         }
         Ok(None)
@@ -172,9 +261,8 @@ impl RelayPool {
 
             // Race between next message and timeout
             let next_msg = event_stream.next();
-            let timeout = Self::sleep_ms(wait_ms(elapsed, events.len()));
-            let result =
-                futures_util::future::select(Box::pin(next_msg), Box::pin(timeout)).await;
+            let timeout = Sleep::start(wait_ms(elapsed, now - last_event_time, events.len()))?;
+            let result = futures_util::future::select(Box::pin(next_msg), timeout).await;
 
             match result {
                 futures_util::future::Either::Left((msg_result, _)) => match msg_result {
@@ -186,7 +274,19 @@ impl RelayPool {
                                 last_event_time = js_sys::Date::now();
                             }
                             Frame::Eose => break ReadEnd::Eose,
-                            Frame::Closed => break ReadEnd::Closed,
+                            Frame::Closed(message) => {
+                                console_log!(
+                                    "relay closed the subscription: prefix={}",
+                                    reason_prefix(&message).unwrap_or("other")
+                                );
+                                break ReadEnd::Closed;
+                            }
+                            Frame::Notice(message) => {
+                                console_log!(
+                                    "relay notice: prefix={}",
+                                    reason_prefix(&message).unwrap_or("other")
+                                );
+                            }
                             Frame::Other => {}
                         }
                     }
@@ -223,19 +323,6 @@ impl RelayPool {
         Ok(Some(RelayRead { events, end }))
     }
 
-    /// Sleep for specified milliseconds using JS setTimeout
-    async fn sleep_ms(ms: u32) {
-        let promise = js_sys::Promise::new(&mut |resolve, _| {
-            let global = js_sys::global();
-            if let Ok(set_timeout) = js_sys::Reflect::get(&global, &JsValue::from_str("setTimeout")) {
-                if let Ok(set_timeout_fn) = set_timeout.dyn_into::<js_sys::Function>() {
-                    let _ = set_timeout_fn.call2(&JsValue::NULL, &resolve, &JsValue::from(ms));
-                }
-            }
-        });
-        let _ = JsFuture::from(promise).await;
-    }
-
     async fn publish_to_relay(&self, event: &serde_json::Value) -> Result<bool> {
         let Some(ws) = self.connect().await? else {
             return Err("relay did not accept the connection".into());
@@ -254,11 +341,21 @@ impl RelayPool {
         let timeout_ms = 3000.0;
 
         loop {
-            if js_sys::Date::now() - start > timeout_ms {
+            let remaining_ms = timeout_ms - (js_sys::Date::now() - start);
+            if remaining_ms <= 0.0 {
                 return Ok(false);
             }
 
-            match event_stream.next().await {
+            // Raced against the time left, so a relay that never answers OK
+            // cannot hold the publish, and its socket, open.
+            let next = Box::pin(event_stream.next());
+            let frame = match futures_util::future::select(next, Sleep::start(remaining_ms as u32)?)
+                .await
+            {
+                futures_util::future::Either::Left((frame, _)) => frame,
+                futures_util::future::Either::Right(_) => return Ok(false),
+            };
+            match frame {
                 Some(Ok(WebsocketEvent::Message(msg))) => {
                     if let Some(text) = msg.text() {
                         if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {

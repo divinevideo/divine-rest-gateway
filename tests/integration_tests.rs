@@ -405,9 +405,10 @@ fn test_second_request_is_cached() {
     assert_eq!(resp2.status(), 200);
     let body2: Value = resp2.json().unwrap();
 
-    // Second response should indicate it was cached
-    // (first might or might not be cached depending on prior requests)
-    if body1["cached"] == false {
+    // Only a complete read is cached, so the second response comes from cache
+    // only when the first was a fresh, complete read. (The first may already
+    // be cached by earlier requests, or incomplete if the relay was slow.)
+    if body1["cached"] == false && body1["complete"] == true {
         assert_eq!(body2["cached"], true, "Second request should be cached");
     }
 }
