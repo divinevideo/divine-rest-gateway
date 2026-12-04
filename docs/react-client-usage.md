@@ -288,9 +288,11 @@ export function useFeed(authors: string[], kinds: number[] = [1]) {
         `https://gateway.divine.video/query?filter=${encoded}`
       );
       if (!response.ok) throw new Error(`Gateway answered ${response.status}`);
-      const { events: newEvents } = await response.json();
+      const { events: newEvents, complete } = await response.json();
 
-      if (newEvents.length < 20) setHasMore(false);
+      // A short page ends the feed only when the relay finished the read.
+      // An incomplete read may have stopped before older events arrived.
+      if (complete && newEvents.length < 20) setHasMore(false);
       setEvents(prev => [...prev, ...newEvents]);
     } finally {
       setLoading(false);
