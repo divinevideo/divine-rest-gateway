@@ -9,8 +9,16 @@ REST API for Nostr that provides cached access to relay data via simple HTTP req
 ```typescript
 const GATEWAY_URL = 'https://gateway.divine.video';
 
+// Check the status before using the body: errors such as a `503`
+// relay_unavailable are JSON too, but have no `events`.
+const getJSON = (url: string) =>
+  fetch(url).then(r => {
+    if (!r.ok) throw new Error(`Gateway answered ${r.status}`);
+    return r.json();
+  });
+
 // Fetch a user's profile
-const profile = await fetch(`${GATEWAY_URL}/profile/${pubkey}`).then(r => r.json());
+const profile = await getJSON(`${GATEWAY_URL}/profile/${pubkey}`);
 
 // Query events with a filter
 const filter = { authors: [pubkey], kinds: [1], limit: 20 };
@@ -18,7 +26,7 @@ const encoded = btoa(JSON.stringify(filter))
   .replace(/\+/g, '-')
   .replace(/\//g, '_')
   .replace(/=/g, '');
-const notes = await fetch(`${GATEWAY_URL}/query?filter=${encoded}`).then(r => r.json());
+const notes = await getJSON(`${GATEWAY_URL}/query?filter=${encoded}`);
 ```
 
 ## API Endpoints
@@ -129,7 +137,10 @@ export function useProfile(pubkey: string | undefined) {
     setError(null);
 
     fetch(`https://gateway.divine.video/profile/${pubkey}`)
-      .then(r => r.json())
+      .then(r => {
+        if (!r.ok) throw new Error(`Gateway answered ${r.status}`);
+        return r.json();
+      })
       .then(({ events }) => {
         if (events[0]) {
           setProfile(JSON.parse(events[0].content));
@@ -210,7 +221,10 @@ export function useNostrQuery(filter: NostrFilter | null) {
 
     const encoded = encodeFilter(filter);
     fetch(`https://gateway.divine.video/query?filter=${encoded}`)
-      .then(r => r.json())
+      .then(r => {
+        if (!r.ok) throw new Error(`Gateway answered ${r.status}`);
+        return r.json();
+      })
       .then(data => {
         setEvents(data.events);
         setCached(data.cached);
@@ -273,6 +287,7 @@ export function useFeed(authors: string[], kinds: number[] = [1]) {
       const response = await fetch(
         `https://gateway.divine.video/query?filter=${encoded}`
       );
+      if (!response.ok) throw new Error(`Gateway answered ${response.status}`);
       const { events: newEvents } = await response.json();
 
       if (newEvents.length < 20) setHasMore(false);
@@ -431,6 +446,13 @@ function encodeFilter(filter: any): string {
     .replace(/=/g, '');
 }
 
+// Errors such as a `503` relay_unavailable are JSON too, but have no `events`.
+async function getJSON(url: string): Promise<any> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Gateway answered ${response.status}`);
+  return response.json();
+}
+
 export function ProfilePage({ pubkey }: { pubkey: string }) {
   const [profile, setProfile] = useState<any>(null);
   const [notes, setNotes] = useState<any[]>([]);
@@ -440,21 +462,26 @@ export function ProfilePage({ pubkey }: { pubkey: string }) {
     async function load() {
       setLoading(true);
 
-      // Fetch profile and notes in parallel
-      const [profileRes, notesRes] = await Promise.all([
-        fetch(`${GATEWAY}/profile/${pubkey}`).then(r => r.json()),
-        fetch(`${GATEWAY}/query?filter=${encodeFilter({
-          authors: [pubkey],
-          kinds: [1],
-          limit: 20
-        })}`).then(r => r.json())
-      ]);
+      try {
+        // Fetch profile and notes in parallel
+        const [profileRes, notesRes] = await Promise.all([
+          getJSON(`${GATEWAY}/profile/${pubkey}`),
+          getJSON(`${GATEWAY}/query?filter=${encodeFilter({
+            authors: [pubkey],
+            kinds: [1],
+            limit: 20
+          })}`)
+        ]);
 
-      if (profileRes.events[0]) {
-        setProfile(JSON.parse(profileRes.events[0].content));
+        if (profileRes.events[0]) {
+          setProfile(JSON.parse(profileRes.events[0].content));
+        }
+        setNotes(notesRes.events);
+      } catch (err) {
+        console.error('Could not load the profile page:', err);
+      } finally {
+        setLoading(false);
       }
-      setNotes(notesRes.events);
-      setLoading(false);
     }
 
     load();

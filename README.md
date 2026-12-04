@@ -50,9 +50,9 @@ The response wraps the matched events:
 
 `cached` and `cache_age_seconds` indicate whether the response came from cache and how old it is.
 
-`eose` and `complete` are `true` only when the relay sent EOSE for the query, meaning it had no more stored events to send. They are `false` when the read ended any other way: the relay did not answer in time, stopped sending part-way, closed the subscription or the connection, or 500 events arrived before EOSE. The events collected so far are still returned, but they may not be all of them, and an empty list does not mean nothing matches. An incomplete response is sent with `Cache-Control: no-store` and is not kept in the gateway's cache, so asking again reads the relay again.
+`eose` and `complete` are `true` only when the relay sent EOSE for the query, meaning it had no more stored events to send. They are `false` when the read ended any other way: the relay did not answer in time, stopped sending part-way, closed the subscription or the connection, or had more than 500 events to send (the first 500 are returned). The events collected so far are still returned, but they may not be all of them, and an empty list does not mean nothing matches. An incomplete response is sent with `Cache-Control: no-store` and is not kept in the gateway's cache, so asking again reads the relay again.
 
-If the relay does not accept a connection after three tries, or within 4 seconds (2 seconds per try), the gateway answers `503` with `{"error":"relay_unavailable"}`, `Cache-Control: no-store` and `Retry-After: 1`, which browser pages on other origins can read.
+If the relay does not accept a connection after three tries, or within 4 seconds (2 seconds per try), the gateway answers `503` with `{"error":"relay_unavailable","detail":"the relay did not accept the connection"}`, `Cache-Control: no-store` and `Retry-After: 1`, which browser pages on other origins can read.
 
 To bypass the cache and force a fresh relay fetch, add `?nocache=1` (or `nocache=true`) to the query string, or send a `Cache-Control: no-cache` request header.
 
@@ -127,7 +127,7 @@ The gateway is a single Cloudflare Worker with these moving parts:
 - **Short links (`src/short_links.rs`, `src/short_link_contract.rs`)** — the `POST /api/links` handler: strict CORS, anonymous request and response contract checks, and the bounded call to the link shortener.
 - **ShortLinkLimiter (`src/short_link_limiter.rs`)** — a SQLite-backed Durable Object that serializes the per-IP creation quota so concurrent requests cannot exceed it.
 
-On a cache miss the router forwards the raw filter to the RelayPool Durable Object, caches the returned events with a content-aware TTL, and responds. Responses also carry `Cache-Control: public, max-age=<ttl>, s-maxage=<ttl>`, so Cloudflare's edge cache absorbs repeated identical requests in front of KV.
+On a cache miss the router forwards the raw filter to the RelayPool Durable Object. When the relay finished the read (sent EOSE), the router caches the events with a content-aware TTL and responds with `Cache-Control: public, max-age=<ttl>, s-maxage=<ttl>`, so Cloudflare's edge cache absorbs repeated identical requests in front of KV. A read that ended any other way is returned with `Cache-Control: no-store` and is not cached, so the next request for the same filter reads the relay again.
 
 TTLs are chosen from the first `kind` in the filter:
 
