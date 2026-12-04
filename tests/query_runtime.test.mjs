@@ -30,7 +30,7 @@ async function gateway(t, relay) {
   const seen = { upgrades: 0, unexpected: [], logs: [] };
   const mf = new Miniflare({
     modules: true,
-    scriptPath: "tests/short_links_fixture.mjs",
+    scriptPath: "tests/query_fixture.mjs",
     modulesRules: [
       { type: "ESModule", include: ["**/*.js"], fallthrough: true },
       { type: "CompiledWasm", include: ["**/*.wasm"] },
@@ -40,10 +40,7 @@ async function gateway(t, relay) {
     cf: false,
     bindings: { RELAY_URL: "wss://relay.test" },
     kvNamespaces: ["REST_GATEWAY_CACHE"],
-    durableObjects: {
-      RELAY_POOL: "RelayPool",
-      SHORT_LINK_LIMITER: { className: "TestLimiter", useSQLite: true },
-    },
+    durableObjects: { RELAY_POOL: "RelayPool" },
     outboundService(request) {
       seen.upgrades++;
       // Recorded, not asserted: an assertion thrown here would only reach the
@@ -72,6 +69,19 @@ async function logged(seen, text, count = 1) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   assert.fail(`expected ${count} log line(s) containing ${JSON.stringify(text)}, got:\n${seen.logs.join("\n")}`);
+}
+
+/// Resolves with `promise`, or fails if it takes longer than `ms`.
+async function within(ms, promise) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /// Accepts the upgrade. `play(socket, subscription)` runs once the REQ
@@ -219,6 +229,44 @@ test("an upgrade refused once succeeds on the retry", async (t) => {
     events: [note("a")], eose: true, complete: true, cached: false,
   });
   assert.equal(seen.upgrades, 2);
+});
+
+test("a read leaves none of its waits running", async (t) => {
+  const { mf } = await gateway(t, () => accept((socket, sub) => {
+    for (let i = 0; i < 50; i++) send(socket, "EVENT", sub, note(`e${i}`));
+    send(socket, "EOSE", sub);
+  }));
+
+  const body = await (await mf.dispatchFetch(queryURL())).json();
+  assert.equal(body.events.length, 50);
+  // Every frame started a wait that the next frame beat. The runtime allows a
+  // limited number of active timers, so none of them may outlive its race.
+  assert.deepEqual(await (await mf.dispatchFetch("https://fixture/timers")).json(), { live: 0 });
+});
+
+test("a request whose wait gets no timer fails instead of hanging", async (t) => {
+  const log = { frames: [], closed: false };
+  const { mf, seen } = await gateway(t, async (attempt) => {
+    // From the relay's answer on, the runtime refuses timers, as it does once
+    // too many are active.
+    await mf.dispatchFetch("https://fixture/refuse-timers");
+    return attempt === 1 ? new Response("busy", { status: 503 }) : accept(() => {}, log);
+  });
+
+  // The wait before retrying the refused upgrade.
+  let response = await within(3000, mf.dispatchFetch(queryURL()));
+  assert.equal(response.status, 500);
+  assert.equal(seen.upgrades, 1);
+
+  // The wait for a frame after the REQ.
+  await mf.dispatchFetch("https://fixture/allow-timers");
+  response = await within(3000, mf.dispatchFetch(queryURL()));
+  assert.equal(response.status, 500);
+  assert.equal(seen.upgrades, 2);
+  assert.deepEqual(log.frames.map((frame) => frame[0]), ["REQ"]);
+  // The failed read still closed its connection.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(log.closed, true);
 });
 
 test("queries arriving together each get their own complete read", async (t) => {

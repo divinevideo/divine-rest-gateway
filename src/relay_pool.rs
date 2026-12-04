@@ -22,6 +22,55 @@ impl Drop for CloseOnDrop<'_> {
     }
 }
 
+/// A wait of some milliseconds. Dropping it clears its timer, so a wait that
+/// lost a race stops counting against the runtime's limit on active timers;
+/// every frame a read receives starts one.
+struct Sleep {
+    done: JsFuture,
+    timer: JsValue,
+}
+
+impl Sleep {
+    /// Starts the timer, or fails when the runtime refuses one, rather than
+    /// returning a wait that never ends.
+    fn start(ms: u32) -> Result<Self> {
+        let set_timeout: js_sys::Function =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("setTimeout"))?
+                .dyn_into()?;
+        let mut timer = Ok(JsValue::UNDEFINED);
+        let done = js_sys::Promise::new(&mut |resolve, _| {
+            timer = set_timeout.call2(&JsValue::NULL, &resolve, &JsValue::from(ms));
+        });
+        Ok(Self {
+            done: JsFuture::from(done),
+            timer: timer?,
+        })
+    }
+}
+
+impl std::future::Future for Sleep {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        std::pin::Pin::new(&mut self.done).poll(cx).map(|_| ())
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        // Clearing a timer that already fired does nothing.
+        if let Ok(clear_timeout) =
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("clearTimeout"))
+                .and_then(|clear| clear.dyn_into::<js_sys::Function>())
+        {
+            let _ = clear_timeout.call1(&JsValue::NULL, &self.timer);
+        }
+    }
+}
+
 #[durable_object]
 pub struct RelayPool {
     state: State,
@@ -130,7 +179,7 @@ impl RelayPool {
                 // do not retry in lockstep.
                 let base_ms = 150 + (attempt - 1) * 250;
                 let jitter_ms = (js_sys::Math::random() * 50.0) as u32;
-                Self::sleep_ms(base_ms + jitter_ms).await;
+                Sleep::start(base_ms + jitter_ms)?.await;
             }
         }
         Ok(None)
@@ -172,9 +221,8 @@ impl RelayPool {
 
             // Race between next message and timeout
             let next_msg = event_stream.next();
-            let timeout = Self::sleep_ms(wait_ms(elapsed, events.len()));
-            let result =
-                futures_util::future::select(Box::pin(next_msg), Box::pin(timeout)).await;
+            let timeout = Sleep::start(wait_ms(elapsed, events.len()))?;
+            let result = futures_util::future::select(Box::pin(next_msg), timeout).await;
 
             match result {
                 futures_util::future::Either::Left((msg_result, _)) => match msg_result {
@@ -221,19 +269,6 @@ impl RelayPool {
         );
 
         Ok(Some(RelayRead { events, end }))
-    }
-
-    /// Sleep for specified milliseconds using JS setTimeout
-    async fn sleep_ms(ms: u32) {
-        let promise = js_sys::Promise::new(&mut |resolve, _| {
-            let global = js_sys::global();
-            if let Ok(set_timeout) = js_sys::Reflect::get(&global, &JsValue::from_str("setTimeout")) {
-                if let Ok(set_timeout_fn) = set_timeout.dyn_into::<js_sys::Function>() {
-                    let _ = set_timeout_fn.call2(&JsValue::NULL, &resolve, &JsValue::from(ms));
-                }
-            }
-        });
-        let _ = JsFuture::from(promise).await;
     }
 
     async fn publish_to_relay(&self, event: &serde_json::Value) -> Result<bool> {
