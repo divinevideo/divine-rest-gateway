@@ -1,7 +1,10 @@
 // Test-only entry for the query runtime tests. The Worker and its RelayPool run
-// unchanged; this module counts the timers they leave running, can refuse new
-// ones the way the runtime does once too many are active, and can make cache
-// writes fail.
+// unchanged; this module counts the timers they leave running, reports how far
+// their table of JS values has grown, can delay new timers or refuse them the
+// way the runtime does once too many are active, and can make cache writes
+// fail.
+// Imported first, so that it captures the wasm instance the Worker creates.
+import { externrefSlots } from "./wasm_capture.mjs";
 import gateway, { RelayPool } from "../build/worker/shim.mjs";
 
 const live = new Set();
@@ -70,6 +73,7 @@ export default class extends gateway {
     const url = new URL(request.url);
     if (url.hostname === "fixture") {
       if (url.pathname === "/timers") return Response.json({ live: live.size });
+      if (url.pathname === "/externrefs") return Response.json({ slots: externrefSlots() });
       if (url.pathname === "/refuse-timers" || url.pathname === "/allow-timers") {
         refuseTimers = url.pathname === "/refuse-timers";
         return new Response(null, { status: 204 });

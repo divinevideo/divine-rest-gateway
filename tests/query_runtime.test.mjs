@@ -292,6 +292,28 @@ test("a read leaves none of its waits running", async (t) => {
   assert.deepEqual(await (await mf.dispatchFetch("https://fixture/timers")).json(), { live: 0 });
 });
 
+test("the waits a read cancels let go of the JS values they held", async (t) => {
+  const { mf } = await gateway(t, () => accept((socket, sub) => {
+    for (let i = 0; i < 200; i++) send(socket, "EVENT", sub, note(`e${i}`));
+    send(socket, "EOSE", sub);
+  }));
+  const read = async (n) => {
+    // A different author each time, so that no read is answered from the cache.
+    const authors = [n.toString(16).padStart(64, "0")];
+    const body = await (await mf.dispatchFetch(queryURL({ ...filter, authors, limit: 500 }))).json();
+    assert.equal(body.events.length, 200);
+  };
+  const slots = async () => (await (await mf.dispatchFetch("https://fixture/externrefs")).json()).slots;
+
+  await read(0);
+  const afterFirstRead = await slots();
+  for (let n = 1; n <= 5; n++) await read(n);
+  // Every frame cancels the wait it raced. A cancelled wait whose promise is
+  // never settled keeps two JS values for as long as the shared RelayPool
+  // runs, so these five reads would leave about 2,000 behind.
+  assert.equal(await slots(), afterFirstRead);
+});
+
 test("a request whose wait gets no timer fails instead of hanging", async (t) => {
   const log = { frames: [], closed: false };
   const { mf, seen } = await gateway(t, async (attempt) => {
