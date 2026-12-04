@@ -264,6 +264,8 @@ function UserFeed({ pubkey }: { pubkey: string }) {
 ```typescript
 import { useState, useCallback } from 'react';
 
+const PAGE_SIZE = 20;
+
 export function useFeed(authors: string[], kinds: number[] = [1]) {
   const [events, setEvents] = useState<NostrEvent[]>([]);
   const [loading, setLoading] = useState(false);
@@ -274,26 +276,49 @@ export function useFeed(authors: string[], kinds: number[] = [1]) {
 
     setLoading(true);
 
-    const oldest = events[events.length - 1];
-    const filter: NostrFilter = {
-      authors,
-      kinds,
-      limit: 20,
-      ...(oldest && { until: oldest.created_at - 1 })
-    };
-
-    try {
+    const fetchPage = async (
+      until?: number
+    ): Promise<{ events: NostrEvent[]; complete: boolean }> => {
+      const filter: NostrFilter = {
+        authors,
+        kinds,
+        limit: PAGE_SIZE,
+        ...(until !== undefined && { until })
+      };
       const encoded = encodeFilter(filter);
       const response = await fetch(
         `https://gateway.divine.video/query?filter=${encoded}`
       );
       if (!response.ok) throw new Error(`Gateway answered ${response.status}`);
-      const { events: newEvents, complete } = await response.json();
+      return response.json();
+    };
+
+    try {
+      const shown = new Set(events.map(e => e.id));
+      const oldest = events[events.length - 1];
+      // `until` includes its own second, and the last page may have ended
+      // partway through the oldest event's second. Ask for that second
+      // again; the events already shown are dropped below.
+      let { events: page, complete } = await fetchPage(oldest?.created_at);
+      if (oldest && page.length >= PAGE_SIZE && page.every(e => shown.has(e.id))) {
+        // At least a page of events share that second, and `until` cannot
+        // page within one. Step past it; any more events in it are skipped.
+        ({ events: page, complete } = await fetchPage(oldest.created_at - 1));
+      }
 
       // A short page ends the feed only when the relay finished the read.
       // An incomplete read may have stopped before older events arrived.
-      if (complete && newEvents.length < 20) setHasMore(false);
-      setEvents(prev => [...prev, ...newEvents]);
+      if (complete && page.length < PAGE_SIZE) setHasMore(false);
+      // Relays may send events out of order. Sort newest first, so the last
+      // event in the feed is always the oldest. If such a relay also cuts a
+      // read short, events it did not send can be newer than that one, and
+      // later pages never fetch them.
+      page.sort((a, b) => b.created_at - a.created_at);
+      setEvents(prev => {
+        // Check against the latest state: another call may have added some.
+        const ids = new Set(prev.map(e => e.id));
+        return [...prev, ...page.filter(e => !ids.has(e.id))];
+      });
     } finally {
       setLoading(false);
     }
@@ -334,8 +359,8 @@ Standard NIP-01 filter fields:
 | `kinds` | `number[]` | Event kinds (0=profile, 1=note, etc) |
 | `#e` | `string[]` | Events being referenced |
 | `#p` | `string[]` | Pubkeys being tagged |
-| `since` | `number` | Unix timestamp, events after |
-| `until` | `number` | Unix timestamp, events before |
+| `since` | `number` | Unix timestamp, events at or after it |
+| `until` | `number` | Unix timestamp, events at or before it |
 | `limit` | `number` | Max events to return |
 
 ## Cache TTLs
