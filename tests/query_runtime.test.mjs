@@ -279,6 +279,24 @@ test("an upgrade refused once succeeds on the retry", async (t) => {
   assert.equal(seen.upgrades, 2);
 });
 
+test("an upgrade that stalls once succeeds on the retry", async (t) => {
+  const { mf, seen } = await gateway(t, (attempt) => attempt === 1
+    ? new Promise(() => {})
+    : accept((socket, sub) => {
+      send(socket, "EVENT", sub, note("a"));
+      send(socket, "EOSE", sub);
+    }));
+
+  // 2 s for the stalled first try, then the retry inside the 4 s deadline.
+  const response = await within(4000, mf.dispatchFetch(queryURL()));
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    events: [note("a")], eose: true, complete: true, cached: false,
+  });
+  assert.equal(seen.upgrades, 2);
+  await logged(seen, "relay connect timed out: attempt=1 after_ms=2000");
+});
+
 test("a read leaves none of its waits running", async (t) => {
   const { mf } = await gateway(t, () => accept((socket, sub) => {
     for (let i = 0; i < 50; i++) send(socket, "EVENT", sub, note(`e${i}`));
