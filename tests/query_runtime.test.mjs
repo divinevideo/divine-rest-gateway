@@ -11,9 +11,23 @@ function queryURL(value = filter) {
   return `https://gateway.divine.video/query?filter=${encoded}`;
 }
 
+/// Collects what a runtime stream prints, one entry per line.
+function collectLines(stream, lines) {
+  let partial = "";
+  stream.on("data", (chunk) => {
+    partial += chunk;
+    let end;
+    while ((end = partial.indexOf("\n")) >= 0) {
+      lines.push(partial.slice(0, end));
+      partial = partial.slice(end + 1);
+    }
+  });
+}
+
 /// Starts the gateway. `relay(attempt)` answers each WebSocket upgrade.
+/// `seen.logs` holds what the Worker printed.
 async function gateway(t, relay) {
-  const seen = { upgrades: 0 };
+  const seen = { upgrades: 0, unexpected: [], logs: [] };
   const mf = new Miniflare({
     modules: true,
     scriptPath: "tests/short_links_fixture.mjs",
@@ -32,14 +46,32 @@ async function gateway(t, relay) {
     },
     outboundService(request) {
       seen.upgrades++;
-      assert.equal(request.url, "https://relay.test/");
-      assert.equal(request.headers.get("upgrade"), "websocket");
+      // Recorded, not asserted: an assertion thrown here would only reach the
+      // Worker as a refused upgrade, which several tests expect anyway.
+      if (request.url !== "https://relay.test/" || request.headers.get("upgrade") !== "websocket") {
+        seen.unexpected.push(`${request.url} upgrade=${request.headers.get("upgrade")}`);
+      }
       return relay(seen.upgrades);
+    },
+    handleRuntimeStdio(stdout, stderr) {
+      collectLines(stdout, seen.logs);
+      collectLines(stderr, seen.logs);
     },
   });
   t.after(() => mf.dispose());
+  t.after(() => assert.deepEqual(seen.unexpected, [], "every outbound request is a relay upgrade"));
   await mf.ready;
   return { mf, seen };
+}
+
+/// Waits until the Worker has printed `count` lines containing `text`.
+async function logged(seen, text, count = 1) {
+  for (let waited = 0; waited < 2000; waited += 10) {
+    const lines = seen.logs.filter((line) => line.includes(text));
+    if (lines.length >= count) return lines;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`expected ${count} log line(s) containing ${JSON.stringify(text)}, got:\n${seen.logs.join("\n")}`);
 }
 
 /// Accepts the upgrade. `play(socket, subscription)` runs once the REQ
@@ -118,7 +150,7 @@ test("events followed by silence are returned as an incomplete read", async (t) 
 
 test("a subscription or connection the relay closes is an incomplete read", async (t) => {
   let mode = "closed-frame";
-  const { mf } = await gateway(t, () => accept((socket, sub) => {
+  const { mf, seen } = await gateway(t, () => accept((socket, sub) => {
     send(socket, "EVENT", sub, note("a"));
     if (mode === "closed-frame") send(socket, "CLOSED", sub, "rate-limited: slow down");
     else socket.close(1011, "going away");
@@ -127,11 +159,14 @@ test("a subscription or connection the relay closes is an incomplete read", asyn
   const closedFrame = await (await mf.dispatchFetch(queryURL())).json();
   assert.equal(closedFrame.complete, false);
   assert.deepEqual(closedFrame.events, [note("a")]);
+  // Ended by the CLOSED frame, not by the idle timeout that follows the event.
+  await logged(seen, "relay read: end=closed", 1);
 
   mode = "socket-closed";
   const socketClosed = await (await mf.dispatchFetch(queryURL())).json();
   assert.equal(socketClosed.complete, false);
   assert.equal(socketClosed.eose, false);
+  await logged(seen, "relay read: end=closed", 2);
 });
 
 test("an EOSE for another subscription does not complete this read", async (t) => {
@@ -144,8 +179,10 @@ test("an EOSE for another subscription does not complete this read", async (t) =
 });
 
 test("a relay that refuses the upgrade is retried, then reported as unavailable", async (t) => {
+  // Not a 2xx: Miniflare turns a 2xx answer to an upgrade into a bare 500
+  // before the Worker sees its status or headers.
   const { mf, seen } = await gateway(t, () => new Response("<html>not a websocket</html>", {
-    status: 200, headers: { "Content-Type": "text/html", Server: "synthetic" },
+    status: 403, headers: { "Content-Type": "text/html", Server: "synthetic" },
   }));
 
   const response = await mf.dispatchFetch(queryURL());
@@ -157,6 +194,11 @@ test("a relay that refuses the upgrade is retried, then reported as unavailable"
   assert.equal(response.headers.get("retry-after"), "1");
   assert.equal(response.headers.get("access-control-allow-origin"), "*");
   assert.equal(seen.upgrades, 3);
+  // Each refusal is logged with what the relay answered.
+  for (const attempt of [1, 2, 3]) {
+    await logged(seen,
+      `relay refused websocket upgrade: attempt=${attempt} status=403 server=Some("synthetic") content_type=Some("text/html")`);
+  }
 
   // Nothing was cached: the next request tries the relay again.
   await mf.dispatchFetch(queryURL());
