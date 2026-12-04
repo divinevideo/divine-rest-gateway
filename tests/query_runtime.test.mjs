@@ -224,6 +224,7 @@ test("a relay that refuses the upgrade is retried, then reported as unavailable"
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.headers.get("retry-after"), "1");
   assert.equal(response.headers.get("access-control-allow-origin"), "*");
+  assert.equal(response.headers.get("access-control-expose-headers"), "Retry-After");
   assert.equal(seen.upgrades, 3);
   // Each refusal is logged with what the relay answered.
   for (const attempt of [1, 2, 3]) {

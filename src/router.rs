@@ -194,7 +194,11 @@ fn relay_unavailable() -> Result<Response> {
     let err = ErrorResponse::new("relay_unavailable")
         .with_detail("the relay did not accept the connection");
     let mut response = json_response_uncached(&err, 503)?;
-    response.headers_mut().set("Retry-After", "1")?;
+    let headers = response.headers_mut();
+    headers.set("Retry-After", "1")?;
+    // Retry-After is not a CORS-safelisted response header: without this, a
+    // browser page on another origin cannot read it.
+    headers.set("Access-Control-Expose-Headers", "Retry-After")?;
     Ok(response)
 }
 
