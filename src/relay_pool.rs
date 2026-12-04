@@ -1,11 +1,26 @@
 // ABOUTME: Durable Object that maintains persistent websocket connections to Nostr relay
 // ABOUTME: Handles query execution, request coalescing, and connection management
 
+use crate::relay_read::{
+    classify_frame, end_before_wait, wait_ms, Frame, ReadEnd, RelayRead, EVENT_LIMIT,
+};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use worker::*;
+
+/// Times the WebSocket upgrade is tried before the relay counts as unavailable.
+const CONNECT_ATTEMPTS: u32 = 3;
+
+/// Closes an accepted outbound WebSocket on every exit path, including early `?` returns.
+struct CloseOnDrop<'a>(&'a WebSocket);
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.close(Some(1000), Some("done"));
+    }
+}
 
 #[durable_object]
 pub struct RelayPool {
@@ -47,8 +62,13 @@ impl RelayPool {
     async fn handle_query(&self, mut req: Request) -> Result<Response> {
         // Get raw filter string - pass directly to relay without parsing
         let filter_str = req.text().await?;
-        let events = self.query_relay_raw(&filter_str).await?;
-        Response::from_json(&events)
+        match self.query_relay_raw(&filter_str).await? {
+            Some(read) => Response::from_json(&read),
+            None => Ok(
+                Response::from_json(&serde_json::json!({ "error": "relay_unavailable" }))?
+                    .with_status(503),
+            ),
+        }
     }
 
     async fn handle_publish(&self, mut req: Request) -> Result<Response> {
@@ -63,15 +83,69 @@ impl RelayPool {
         Response::from_json(&serde_json::json!({ "found": found }))
     }
 
-    /// Query relay with raw filter string - NO PARSING, preserves ALL fields
-    async fn query_relay_raw(&self, filter_json: &str) -> Result<Vec<serde_json::Value>> {
+    /// Opens a WebSocket to the relay, or returns `None` when the relay did
+    /// not accept the upgrade after [`CONNECT_ATTEMPTS`] tries.
+    ///
+    /// The upgrade is a plain fetch so that a refusal can be logged with the
+    /// status the relay answered; `WebSocket::connect` reports only that the
+    /// server did not accept.
+    async fn connect(&self) -> Result<Option<WebSocket>> {
         let relay_url = self.get_relay_url();
+        let mut url: Url = relay_url.parse().map_err(|_| "Invalid relay URL")?;
+        let scheme = match url.scheme() {
+            "ws" => "http",
+            "wss" => "https",
+            other => other,
+        }
+        .to_string();
+        url.set_scheme(&scheme).map_err(|_| "Invalid relay URL")?;
 
-        // Parse URL for WebSocket connection
-        let url = relay_url.parse().map_err(|_| "Invalid relay URL")?;
+        for attempt in 1..=CONNECT_ATTEMPTS {
+            let mut req = Request::new(url.as_str(), Method::Get)?;
+            req.headers_mut()?.set("upgrade", "websocket")?;
+            match Fetch::Request(req).send().await {
+                Ok(res) => {
+                    let status = res.status_code();
+                    let server = res.headers().get("server").ok().flatten();
+                    let content_type = res.headers().get("content-type").ok().flatten();
+                    let cf_ray = res.headers().get("cf-ray").ok().flatten();
+                    if let Some(ws) = res.websocket() {
+                        return Ok(Some(ws));
+                    }
+                    console_log!(
+                        "relay refused websocket upgrade: attempt={} status={} server={:?} content_type={:?} cf_ray={:?}",
+                        attempt,
+                        status,
+                        server,
+                        content_type,
+                        cf_ray
+                    );
+                }
+                Err(e) => {
+                    console_log!("relay connect failed: attempt={} error={}", attempt, e);
+                }
+            }
+            if attempt < CONNECT_ATTEMPTS {
+                // 150 ms, then 400 ms, plus small jitter so concurrent refusals
+                // do not retry in lockstep.
+                let base_ms = 150 + (attempt - 1) * 250;
+                let jitter_ms = (js_sys::Math::random() * 50.0) as u32;
+                Self::sleep_ms(base_ms + jitter_ms).await;
+            }
+        }
+        Ok(None)
+    }
 
-        // Create websocket connection
-        let ws = WebSocket::connect(url).await?;
+    /// Query relay with raw filter string - NO PARSING, preserves ALL fields.
+    ///
+    /// Returns what was collected and why the read ended, or `None` when the
+    /// relay could not be reached.
+    async fn query_relay_raw(&self, filter_json: &str) -> Result<Option<RelayRead>> {
+        let connect_start = js_sys::Date::now();
+        let Some(ws) = self.connect().await? else {
+            return Ok(None);
+        };
+        let _close = CloseOnDrop(&ws);
         ws.accept()?;
 
         // Create event stream
@@ -85,96 +159,68 @@ impl RelayPool {
         ws.send_with_str(&req_msg)?;
 
         let mut events = Vec::new();
-        let limit = 500; // Max events to collect before giving up
         let start = js_sys::Date::now();
-        let max_timeout_ms = 5000.0; // 5 second max
-        let idle_timeout_ms = 300.0; // 300ms idle timeout
-        let empty_timeout_ms = 1000.0; // 1s timeout for empty results
         let mut last_event_time = start;
 
-        // Collect events until done
-        loop {
+        // Collect events until the relay says it is done, or a limit ends the read
+        let end = loop {
             let now = js_sys::Date::now();
             let elapsed = now - start;
-
-            // Check timeouts BEFORE waiting
-            if elapsed > max_timeout_ms {
-                break; // Max timeout
-            }
-            if !events.is_empty() && (now - last_event_time) > idle_timeout_ms {
-                break; // Idle timeout after first event
-            }
-            if events.is_empty() && elapsed > empty_timeout_ms {
-                break; // 1s timeout for empty results
-            }
-            if events.len() >= limit {
-                break; // Limit reached
-            }
-
-            // Calculate remaining time for this iteration
-            let remaining = if events.is_empty() {
-                empty_timeout_ms - elapsed
-            } else {
-                idle_timeout_ms.min(max_timeout_ms - elapsed)
-            };
-
-            if remaining <= 0.0 {
-                break;
+            if let Some(end) = end_before_wait(elapsed, now - last_event_time, events.len()) {
+                break end;
             }
 
             // Race between next message and timeout
             let next_msg = event_stream.next();
-            let timeout = Self::sleep_ms(remaining.min(500.0) as u32); // Check every 500ms max
-
-            // Use select to race timeout vs message
-            let result = futures_util::future::select(
-                Box::pin(next_msg),
-                Box::pin(timeout),
-            )
-            .await;
+            let timeout = Self::sleep_ms(wait_ms(elapsed, events.len()));
+            let result =
+                futures_util::future::select(Box::pin(next_msg), Box::pin(timeout)).await;
 
             match result {
-                futures_util::future::Either::Left((msg_result, _)) => {
-                    // Got a message
-                    match msg_result {
-                        Some(Ok(WebsocketEvent::Message(msg))) => {
-                            if let Some(text) = msg.text() {
-                                if let Ok(parsed) =
-                                    serde_json::from_str::<Vec<serde_json::Value>>(&text)
-                                {
-                                    if parsed.len() >= 2 {
-                                        match parsed[0].as_str() {
-                                            Some("EVENT") if parsed.len() >= 3 => {
-                                                events.push(parsed[2].clone());
-                                                last_event_time = js_sys::Date::now();
-                                            }
-                                            Some("EOSE") => break,
-                                            Some("NOTICE") => {
-                                                console_log!("Relay notice: {:?}", parsed.get(1));
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
+                futures_util::future::Either::Left((msg_result, _)) => match msg_result {
+                    Some(Ok(WebsocketEvent::Message(msg))) => {
+                        let Some(text) = msg.text() else { continue };
+                        match classify_frame(&text, &sub_id) {
+                            Frame::Event(event) => {
+                                events.push(event);
+                                last_event_time = js_sys::Date::now();
                             }
+                            Frame::Eose => break ReadEnd::Eose,
+                            Frame::Closed => break ReadEnd::Closed,
+                            Frame::Other => {}
                         }
-                        Some(Ok(WebsocketEvent::Close(_))) => break,
-                        Some(Err(_)) => break,
-                        None => break,
                     }
-                }
+                    Some(Ok(WebsocketEvent::Close(_))) | Some(Err(_)) | None => {
+                        break ReadEnd::Closed
+                    }
+                },
                 futures_util::future::Either::Right((_, _)) => {
                     // Timeout - continue loop to re-check timeouts
                     continue;
                 }
             }
-        }
+        };
 
-        // Send CLOSE
+        // The read waits for one frame past the limit; keep only the limit.
+        events.truncate(EVENT_LIMIT);
+
+        // End the subscription and the connection. A socket left open stays
+        // open on the relay until one side times it out.
         let close_msg = serde_json::json!(["CLOSE", sub_id]);
         let _ = ws.send_with_str(&close_msg.to_string());
+        drop(event_stream);
+        drop(_close);
 
-        Ok(events)
+        // The filter is not logged: it can name people.
+        console_log!(
+            "relay read: end={} events={} connect_ms={} read_ms={}",
+            end.as_str(),
+            events.len(),
+            (start - connect_start) as u64,
+            (js_sys::Date::now() - start) as u64
+        );
+
+        Ok(Some(RelayRead { events, end }))
     }
 
     /// Sleep for specified milliseconds using JS setTimeout
@@ -191,12 +237,10 @@ impl RelayPool {
     }
 
     async fn publish_to_relay(&self, event: &serde_json::Value) -> Result<bool> {
-        let relay_url = self.get_relay_url();
-
-        // Parse URL for WebSocket connection
-        let url = relay_url.parse().map_err(|_| "Invalid relay URL")?;
-
-        let ws = WebSocket::connect(url).await?;
+        let Some(ws) = self.connect().await? else {
+            return Err("relay did not accept the connection".into());
+        };
+        let _close = CloseOnDrop(&ws);
         ws.accept()?;
 
         let mut event_stream = ws.events()?;
@@ -232,8 +276,10 @@ impl RelayPool {
 
     async fn verify_event(&self, event_id: &str) -> Result<bool> {
         let filter = format!(r#"{{"ids":["{}"],"limit":1}}"#, event_id);
-        let events = self.query_relay_raw(&filter).await?;
-        Ok(!events.is_empty())
+        let Some(read) = self.query_relay_raw(&filter).await? else {
+            return Err("relay did not accept the connection".into());
+        };
+        Ok(!read.events.is_empty())
     }
 }
 

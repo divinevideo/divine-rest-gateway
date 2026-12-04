@@ -3,6 +3,7 @@
 
 use crate::cache::Cache;
 use crate::filter::Filter;
+use crate::relay_read::RelayRead;
 use crate::types::{ErrorResponse, QueryResponse};
 use worker::*;
 
@@ -130,21 +131,42 @@ async fn handle_query(req: Request, env: Env) -> Result<Response> {
     )?;
 
     let mut do_resp = stub.fetch_with_request(do_req).await?;
-    let events: Vec<serde_json::Value> = do_resp.json().await?;
+    if do_resp.status_code() == 503 {
+        return relay_unavailable();
+    }
+    let read: RelayRead = do_resp.json().await?;
+    let complete = read.end.is_complete();
 
-    // Cache the result
-    cache
-        .put_query(&cache_key, events.clone(), true, filter.ttl_seconds())
-        .await?;
+    // Only a read the relay finished is stored. A partial one would be served
+    // as the whole answer to every later request for the same filter.
+    if complete {
+        cache
+            .put_query(&cache_key, read.events.clone(), true, filter.ttl_seconds())
+            .await?;
+    }
 
     let response = QueryResponse {
-        events,
-        eose: true,
-        complete: true,
+        events: read.events,
+        eose: complete,
+        complete,
         cached: false,
         cache_age_seconds: None,
     };
-    json_response_with_cache(&response, 200, filter.ttl_seconds())
+    if complete {
+        json_response_with_cache(&response, 200, filter.ttl_seconds())
+    } else {
+        json_response_uncached(&response, 200)
+    }
+}
+
+/// The relay did not accept a connection. Nothing was read, so there is no
+/// result to return and nothing a client or proxy should keep.
+fn relay_unavailable() -> Result<Response> {
+    let err = ErrorResponse::new("relay_unavailable")
+        .with_detail("the relay did not accept the connection");
+    let mut response = json_response_uncached(&err, 503)?;
+    response.headers_mut().set("Retry-After", "1")?;
+    Ok(response)
 }
 
 async fn handle_profile(_req: Request, env: Env, pubkey: &str) -> Result<Response> {
@@ -366,6 +388,14 @@ fn json_response<T: serde::Serialize>(data: &T, status: u16) -> Result<Response>
     let body = serde_json::to_string(data)?;
     let mut headers = Headers::new();
     headers.set("Content-Type", "application/json")?;
+    Ok(Response::from_body(ResponseBody::Body(body.into_bytes()))?.with_status(status).with_headers(headers))
+}
+
+fn json_response_uncached<T: serde::Serialize>(data: &T, status: u16) -> Result<Response> {
+    let body = serde_json::to_string(data)?;
+    let headers = Headers::new();
+    headers.set("Content-Type", "application/json")?;
+    headers.set("Cache-Control", "no-store")?;
     Ok(Response::from_body(ResponseBody::Body(body.into_bytes()))?.with_status(status).with_headers(headers))
 }
 

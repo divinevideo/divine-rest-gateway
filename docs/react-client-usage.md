@@ -299,8 +299,8 @@ All endpoints return JSON with this structure:
 ```typescript
 interface QueryResponse {
   events: NostrEvent[];  // Array of Nostr events
-  eose: boolean;         // End of stored events reached
-  complete: boolean;     // Query fully satisfied
+  eose: boolean;         // The relay sent EOSE; false if the read ended early
+  complete: boolean;     // Same as eose: false means events may be missing
   cached: boolean;       // Response served from cache
   cache_age_seconds?: number; // How old the cached data is
 }

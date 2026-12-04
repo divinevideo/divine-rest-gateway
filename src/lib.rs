@@ -8,6 +8,7 @@ mod cache;
 mod filter;
 mod queue_consumer;
 mod relay_pool;
+mod relay_read;
 mod router;
 mod short_link_contract;
 mod short_link_limiter;

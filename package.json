@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/short_links_runtime.test.mjs"
+    "test": "node --test tests/short_links_runtime.test.mjs tests/query_runtime.test.mjs"
   },
   "devDependencies": {
     "miniflare": "4.20260730.0"
